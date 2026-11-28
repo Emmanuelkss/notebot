@@ -624,9 +624,18 @@ def resume_progres(historique):
 INTERVALLES = ((100, 14), (80, 7), (60, 3), (0, 1))
 
 
-def intervalle(score):
-    """Nombre de jours à attendre avant de revoir un sujet, selon le dernier score."""
-    return next(jours for minimum, jours in INTERVALLES if score >= minimum)
+# Un bon score en facile prouve moins qu'en difficile : le délai est ajusté selon le niveau.
+# Sous 60 %, on revoit le sujet le lendemain quel que soit le niveau.
+FACTEUR_NIVEAU = {"facile": 0.5, "normal": 1, "difficile": 1.5}
+
+
+def intervalle(score, niveau=None):
+    """Nombre de jours à attendre avant de revoir un sujet, selon le dernier score et son niveau.
+    Un niveau absent ou inconnu (anciens quiz) compte comme normal."""
+    jours = next(jours for minimum, jours in INTERVALLES if score >= minimum)
+    if jours == 1:
+        return 1
+    return max(1, round(jours * FACTEUR_NIVEAU.get(niveau, 1)))
 
 
 def sujets_a_revoir(historique, aujourdhui=None):
@@ -634,7 +643,7 @@ def sujets_a_revoir(historique, aujourdhui=None):
     [(sujet, dernier score, jours de retard)], les plus en retard en premier.
     Les quiz « sujets variés » et ceux sans date valide sont ignorés."""
     aujourdhui = aujourdhui or dt.date.today()
-    derniers = {}  # sujet en minuscules -> (sujet, date, score) du quiz le plus récent
+    derniers = {}  # sujet en minuscules -> (sujet, date, score, niveau) du quiz le plus récent
     for quiz in historique:
         if quiz["sujet"] == SUJET_GENERAL:
             continue
@@ -644,11 +653,12 @@ def sujets_a_revoir(historique, aujourdhui=None):
             continue
         cle = quiz["sujet"].strip().lower()
         if cle not in derniers or date >= derniers[cle][1]:
-            derniers[cle] = (quiz["sujet"], date, round(100 * quiz["points"] / quiz["total"]))
+            derniers[cle] = (quiz["sujet"], date, round(100 * quiz["points"] / quiz["total"]),
+                             quiz.get("niveau"))
 
     resultat = []
-    for sujet, date, score in derniers.values():
-        retard = (aujourdhui - date).days - intervalle(score)
+    for sujet, date, score, niveau in derniers.values():
+        retard = (aujourdhui - date).days - intervalle(score, niveau)
         if retard >= 0:
             resultat.append((sujet, score, retard))
     return sorted(resultat, key=lambda x: (-x[2], x[1], x[0].lower()))
@@ -657,12 +667,13 @@ def sujets_a_revoir(historique, aujourdhui=None):
 def resume_revision(a_revoir):
     if not a_revoir:
         return ("Rien à revoir aujourd'hui. Les sujets reviennent ici quand il est temps "
-                "de refaire un quiz : 1 jour après un score sous 60 %, puis 3, 7 ou 14 jours selon ton score.")
+                "de refaire un quiz : 1 jour après un score sous 60 %, puis 3, 7 ou 14 jours selon ton score "
+                "(délai divisé par 2 en facile, multiplié par 1,5 en difficile).")
     lignes = ["À revoir aujourd'hui :", ""]
     for sujet, score, retard in a_revoir:
         quand = "prévu aujourd'hui" if retard == 0 else f"en retard de {retard} jour{'s' if retard > 1 else ''}"
         lignes.append(f"- {sujet} : {score} % au dernier quiz, {quand}")
-    lignes += ["", f"Commence par : quiz {a_revoir[0][0]}"]
+    lignes += ["", f"Tape 'quiz revoir' pour commencer par {a_revoir[0][0]}."]
     return "\n".join(lignes)
 
 
@@ -753,6 +764,7 @@ COMMANDES = [
         ("<ta question>", "NoteBot répond à partir de tes notes", True),
         ("quiz [sujet]", f"{QUIZ_QUESTIONS} questions sur tes notes, corrigées une par une ('stop' pour arrêter)", True),
         ("quiz difficile [sujet]", "questions plus exigeantes (ou 'quiz facile' pour plus simple)", True),
+        ("quiz revoir", "quiz sur le sujet le plus en retard dans ta révision", True),
         ("fiche <sujet>", "génère une fiche de révision dans fiches/", True),
         ("cherche <mot>", "trouve le texte exact dans tes notes", False),
         ("notes", "liste tes fichiers de notes", False),
@@ -851,6 +863,15 @@ def main():
             continue
         if question.lower() == "quiz" or question.lower().startswith("quiz "):
             niveau, sujet = lire_commande_quiz(question[4:])
+            if sujet.lower() == "revoir":
+                a_revoir = sujets_a_revoir(charger_progres())
+                if not a_revoir:
+                    print("\n" + resume_revision(a_revoir))
+                    continue
+                sujet = a_revoir[0][0]
+                reste = len(a_revoir) - 1
+                print(f"\nSujet le plus en retard : {sujet}."
+                      + (f" Encore {reste} autre{'s' if reste > 1 else ''} à revoir après." if reste else ""))
             try:
                 verdicts = lancer_quiz(conversation, sujet, niveau=niveau)
             except anthropic.APIError as erreur:
