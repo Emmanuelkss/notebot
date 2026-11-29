@@ -31,6 +31,7 @@ NoteBot : Question 1 : ...
   - `chercher` : trouve un mot ou une expression dans toutes les notes, avec le fichier et le numéro de ligne (ou de page pour un PDF).
 - **Mode quiz** : `quiz [sujet]` pose 5 questions tirées de tes notes, corrige chaque réponse (correct, partiel ou incorrect) et donne ton score à la fin.
 - **Niveaux de difficulté** : `quiz facile <sujet>` pose des questions de définition et corrige avec indulgence, et `quiz difficile <sujet>` demande d'expliquer, de comparer ou d'appliquer, avec une correction plus exigeante. Le niveau est enregistré avec le résultat dans `progres.json`.
+- **Cartes mémoire** : `cartes <sujet>` génère une fois un paquet de 10 cartes (question et réponse, avec le fichier source) à partir de tes notes et l'enregistre dans `cartes/`. Les révisions suivantes ne font aucun appel à l'API : tu vois la question, tu appuies sur Entrée pour la réponse et tu dis si tu la savais. Les cartes les plus souvent ratées reviennent en premier. `cartes` liste tes paquets, et `cartes refaire <sujet>` en génère un nouveau.
 - **Suivi de progression** : chaque quiz est enregistré dans `progres.json`. La commande `progres` montre, pour chaque sujet, ton dernier score, ton meilleur score et ta tendance, avec les sujets les plus faibles en premier et ceux à réviser en priorité.
 - **Fiches de révision** : `fiche <sujet>` rédige une fiche en Markdown à partir de tes notes (l'essentiel, définitions, règles et formules, exemple, pièges, 3 questions pour te tester, sources) et l'enregistre dans `fiches/`.
 - **Révision espacée** : selon ton dernier score à chaque sujet, NoteBot calcule quand refaire un quiz (1 jour sous 60 %, 3 jours sous 80 %, 7 jours sous 100 %, 14 jours à 100 %). Le délai tient compte du niveau du dernier quiz : divisé par 2 en facile, multiplié par 1,5 en difficile (sous 60 %, c'est toujours le lendemain). La commande `revoir` liste les sujets à revoir aujourd'hui, les plus en retard en premier, `quiz revoir` lance directement un quiz sur le premier, et NoteBot te les rappelle à son démarrage.
@@ -112,6 +113,7 @@ Variables optionnelles :
 | `NOTEBOT_MODELE` | Modèle Claude utilisé | `claude-sonnet-5-5` |
 | `NOTEBOT_NOTES` | Dossier contenant les notes | `notes/` à côté du script |
 | `NOTEBOT_FICHES` | Dossier où sont enregistrées les fiches | `fiches/` à côté du script |
+| `NOTEBOT_CARTES` | Dossier où sont enregistrés les paquets de cartes mémoire | `cartes/` à côté du script |
 | `NOTEBOT_CONVERSATIONS` | Dossier où sont enregistrées les conversations exportées | `conversations/` à côté du script |
 | `NOTEBOT_PRIX_ENTREE` | Prix des tokens envoyés, en $ par million (pour estimer le coût) | aucun |
 | `NOTEBOT_PRIX_SORTIE` | Prix des tokens générés, en $ par million (pour estimer le coût) | aucun |
@@ -136,6 +138,8 @@ python script.py
 | `quiz revoir` | Quiz sur le sujet le plus en retard dans ta révision espacée (marche aussi avec un niveau : `quiz difficile revoir`) |
 | `fiche <sujet>` | Crée une fiche de révision dans `fiches/<sujet>.md` (une fiche existante n'est jamais écrasée : `<sujet>-2.md`, etc.) |
 | `progres` | Affiche tes résultats de quiz par sujet et ce qu'il faut réviser en priorité |
+| `cartes <sujet>` | Révise un paquet de cartes mémoire (créé avec l'API la première fois, gratuit ensuite) |
+| `cartes` / `cartes refaire <sujet>` | Liste tes paquets / régénère un paquet |
 | `notes` | Liste tes notes, sans appel à l'API |
 | `cherche <mot>` | Recherche rapide du texte exact dans tes notes, sans appel à l'API |
 | `aide` | Liste toutes les commandes, regroupées par usage, en indiquant celles qui utilisent l'API |
@@ -154,6 +158,7 @@ notebot/
 ├── requirements.txt  # Dépendances Python (anthropic, pypdf)
 ├── notes/        # Tes fichiers de notes (.txt, .md, .pdf), non versionnés
 ├── fiches/       # Fiches de révision générées, non versionnées
+├── cartes/        # Paquets de cartes mémoire, non versionnés
 ├── conversations/  # Conversations exportées, non versionnées
 ├── progres.json  # Résultats de tes quiz, non versionné
 └── README.md

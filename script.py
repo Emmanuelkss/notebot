@@ -22,6 +22,7 @@ MODELE = os.environ.get("NOTEBOT_MODELE", "claude-sonnet-5-5")
 DOSSIER = Path(os.environ.get("NOTEBOT_NOTES", Path(__file__).parent / "notes")).resolve()
 FICHES = Path(os.environ.get("NOTEBOT_FICHES", Path(__file__).parent / "fiches")).resolve()
 CONVERSATIONS = Path(os.environ.get("NOTEBOT_CONVERSATIONS", Path(__file__).parent / "conversations")).resolve()
+CARTES = Path(os.environ.get("NOTEBOT_CARTES", Path(__file__).parent / "cartes")).resolve()
 PROGRES = Path(os.environ.get("NOTEBOT_PROGRES", Path(__file__).parent / "progres.json")).resolve()
 MAX_TOURS = 10
 MAX_TOKENS = 2048
@@ -31,6 +32,7 @@ MAX_CARACTERES = 20000
 MAX_RESULTATS = 50
 EXTENSIONS = {".txt", ".md", ".pdf"}
 QUIZ_QUESTIONS = 5
+NB_CARTES = 10
 VERDICTS = {"correct": 1.0, "partiel": 0.5, "incorrect": 0.0}
 
 SYSTEME = (
@@ -755,6 +757,158 @@ def creer_fiche(sujet, client, afficher=print):
 
 
 # --------------------------------------------------------------------------
+# Cartes mémoire : générées une fois avec l'API, puis révisées gratuitement
+# --------------------------------------------------------------------------
+
+def demande_cartes(sujet, nombre=NB_CARTES):
+    return (
+        f"Crée {nombre} cartes mémoire sur « {sujet} » à partir de mes notes. "
+        "Consulte d'abord mes notes avec les outils (cherche le sujet et ses mots-clés, puis lis les fichiers pertinents). "
+        f"Si mes notes ne parlent pas du tout de ce sujet, réponds uniquement : {AUCUNE_NOTE}\n\n"
+        "Sinon, réponds UNIQUEMENT avec les cartes, sans introduction, dans ce format exact :\n"
+        "Q : <question courte>\nR : <réponse en une ou deux phrases> (fichier)\n\n"
+        "Une carte = une seule notion. Varie les types : définitions, pourquoi, différences, exemples. "
+        "Reste fidèle à mes notes et ne répète pas deux fois la même notion."
+    )
+
+
+def lire_cartes(texte):
+    """Extrait les cartes d'une réponse au format « Q : ... / R : ... ».
+    Une réponse peut tenir sur plusieurs lignes ; une carte sans réponse est ignorée."""
+    cartes, question, reponse = [], None, []
+
+    def terminer():
+        if question and reponse:
+            cartes.append({"question": question, "reponse": " ".join(reponse).strip(), "sue": 0, "ratee": 0})
+
+    for ligne in texte.splitlines():
+        ligne = ligne.strip().strip("*").strip()
+        q = re.match(r"^(?:\d+[.)]\s*)?Q\s*:\s*(.+)", ligne, re.IGNORECASE)
+        r = re.match(r"^R\s*:\s*(.+)", ligne, re.IGNORECASE)
+        if q:
+            terminer()
+            question, reponse = q.group(1).strip(), []
+        elif r and question:
+            reponse = [r.group(1).strip()]
+        elif ligne and question and reponse:
+            reponse.append(ligne)
+    terminer()
+    return cartes
+
+
+def chemin_paquet(sujet, dossier=None):
+    return (dossier or CARTES) / f"{nom_fiche(sujet)}.json"
+
+
+def charger_paquet(chemin):
+    """Lit un paquet de cartes. Retourne None si le fichier est absent ou abîmé."""
+    try:
+        paquet = json.loads(chemin.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(paquet, dict) or not isinstance(paquet.get("cartes"), list):
+        return None
+    paquet["cartes"] = [c for c in paquet["cartes"]
+                        if isinstance(c, dict) and c.get("question") and c.get("reponse")]
+    for carte in paquet["cartes"]:
+        carte["sue"] = int(carte.get("sue", 0) or 0)
+        carte["ratee"] = int(carte.get("ratee", 0) or 0)
+    return paquet if paquet["cartes"] else None
+
+
+def sauver_paquet(paquet, chemin):
+    chemin.parent.mkdir(parents=True, exist_ok=True)
+    chemin.write_text(json.dumps(paquet, ensure_ascii=False, indent=2), encoding="utf-8")
+
+
+def creer_paquet(sujet, client, afficher=print, dossier=None, date=None):
+    """Génère un paquet de cartes avec l'API et l'enregistre. Retourne le paquet, ou None
+    si les notes ne couvrent pas le sujet ou si aucune carte n'a pu être lue."""
+    afficher(f"\nJe consulte tes notes pour créer des cartes sur « {sujet} »...")
+    texte, outils = repondre([{"role": "user", "content": demande_cartes(sujet)}], client, MAX_TOKENS_FICHE)
+    for outil in outils:
+        afficher(f"  [outil] {outil['nom']}({outil['arguments']})")
+    if AUCUNE_NOTE in texte:
+        afficher(f"\nJe n'ai rien trouvé sur « {sujet} » dans tes notes, donc je n'ai pas créé de cartes.")
+        return None
+    cartes = lire_cartes(texte)
+    if not cartes:
+        afficher("\nJe n'ai pas réussi à lire les cartes générées. Réessaie dans un instant.")
+        return None
+    paquet = {"sujet": sujet, "cree": (date or dt.datetime.now()).isoformat(timespec="minutes"), "cartes": cartes}
+    chemin = chemin_paquet(sujet, dossier)
+    sauver_paquet(paquet, chemin)
+    afficher(f"\n{len(cartes)} cartes enregistrées dans {chemin}. Les prochaines révisions seront gratuites.")
+    return paquet
+
+
+def ordre_revision(cartes):
+    """Les cartes les plus souvent ratées passent en premier ; à égalité, l'ordre d'origine est gardé."""
+    return sorted(cartes, key=lambda c: c["sue"] - c["ratee"])
+
+
+def reviser_paquet(paquet, demander=None, afficher=print):
+    """Révise les cartes une par une, sans appel à l'API. Met à jour les compteurs de chaque carte.
+    Retourne (cartes sues, cartes vues)."""
+    demander = demander or input
+    cartes = ordre_revision(paquet["cartes"])
+    afficher(f"\n{len(cartes)} cartes sur « {paquet['sujet']} ». Les plus souvent ratées passent en premier. "
+             "Tape 'stop' pour arrêter.")
+    sues = vues = 0
+    for numero, carte in enumerate(cartes, start=1):
+        afficher(f"\nCarte {numero}/{len(cartes)} : {carte['question']}")
+        try:
+            if demander("(Entrée pour voir la réponse) ").strip().lower() in ("stop", "q", "quitter"):
+                break
+            afficher(f"Réponse : {carte['reponse']}")
+            reponse = ""
+            while reponse not in ("o", "n", "stop"):
+                reponse = demander("Tu la savais ? (o/n) ").strip().lower()[:4]
+                reponse = {"oui": "o", "non": "n", "q": "stop"}.get(reponse, reponse)
+        except (EOFError, KeyboardInterrupt):
+            break
+        if reponse == "stop":
+            break
+        vues += 1
+        if reponse == "o":
+            sues += 1
+            carte["sue"] += 1
+        else:
+            carte["ratee"] += 1
+    if vues:
+        a_retravailler = vues - sues
+        bilan = ("Tout est su, bravo !" if not a_retravailler else
+                 f"{a_retravailler} cartes à retravailler : elles reviendront en premier la prochaine fois."
+                 if a_retravailler > 1 else
+                 "1 carte à retravailler : elle reviendra en premier la prochaine fois.")
+        afficher(f"\nRévision terminée : {sues}/{vues} cartes sues. {bilan}")
+    else:
+        afficher("\nRévision arrêtée avant la première carte.")
+    return sues, vues
+
+
+def resume_paquets(dossier=None):
+    dossier = dossier or CARTES
+    paquets = [(chemin, charger_paquet(chemin)) for chemin in sorted(dossier.glob("*.json"))] if dossier.is_dir() else []
+    paquets = [(chemin, p) for chemin, p in paquets if p]
+    if not paquets:
+        return "Aucun paquet de cartes pour l'instant. Crée-en un avec : cartes <sujet>"
+    lignes = ["Tes paquets de cartes :", ""]
+    for _, paquet in paquets:
+        cartes = paquet["cartes"]
+        a_retravailler = sum(1 for c in cartes if c["ratee"] > c["sue"])
+        jamais = sum(1 for c in cartes if not c["sue"] and not c["ratee"])
+        details = [f"{len(cartes)} cartes"]
+        if a_retravailler:
+            details.append(f"{a_retravailler} à retravailler")
+        if jamais:
+            details.append(f"{jamais} jamais vue{'s' if jamais > 1 else ''}")
+        lignes.append(f"- {paquet['sujet']} ({', '.join(details)})")
+    lignes += ["", "Tape 'cartes <sujet>' pour réviser un paquet, ou 'cartes refaire <sujet>' pour le régénérer."]
+    return "\n".join(lignes)
+
+
+# --------------------------------------------------------------------------
 # Aide : toutes les commandes, regroupées par usage
 # --------------------------------------------------------------------------
 
@@ -766,6 +920,8 @@ COMMANDES = [
         ("quiz difficile [sujet]", "questions plus exigeantes (ou 'quiz facile' pour plus simple)", True),
         ("quiz revoir", "quiz sur le sujet le plus en retard dans ta révision", True),
         ("fiche <sujet>", "génère une fiche de révision dans fiches/", True),
+        ("cartes <sujet>", "révise un paquet de cartes mémoire (créé avec l'API la première fois)", False),
+        ("cartes", "liste tes paquets ; 'cartes refaire <sujet>' en génère un nouveau", False),
         ("cherche <mot>", "trouve le texte exact dans tes notes", False),
         ("notes", "liste tes fichiers de notes", False),
     ]),
@@ -846,6 +1002,36 @@ def main():
             continue
         if question.lower() in ("progres", "progrès"):
             print("\n" + resume_progres(charger_progres()))
+            continue
+        if question.lower() == "cartes" or question.lower().startswith("cartes "):
+            sujet = question[6:].strip()
+            if not sujet:
+                print("\n" + resume_paquets())
+                continue
+            refaire = sujet.lower() == "refaire" or sujet.lower().startswith("refaire ")
+            if refaire:
+                sujet = sujet[7:].strip()
+                if not sujet:
+                    print("Précise le sujet du paquet à refaire, par exemple : cartes refaire pointeurs")
+                    continue
+            chemin = chemin_paquet(sujet)
+            paquet = None if refaire else charger_paquet(chemin)
+            if paquet is None:
+                try:
+                    paquet = creer_paquet(sujet, conversation.client)
+                except anthropic.APIError as erreur:
+                    print("\nErreur de l'API :", erreur)
+                except TropDEtapes as erreur:
+                    print("\nErreur :", erreur)
+                except OSError as erreur:
+                    print("\nImpossible d'enregistrer les cartes :", erreur)
+                if paquet is None:
+                    continue
+            reviser_paquet(paquet)
+            try:
+                sauver_paquet(paquet, chemin)
+            except OSError as erreur:
+                print("\nImpossible d'enregistrer ta révision :", erreur)
             continue
         if question.lower() == "fiche" or question.lower().startswith("fiche "):
             sujet = question[5:].strip()
