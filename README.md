@@ -1,5 +1,7 @@
 # NoteBot
 
+[![Tests](https://github.com/Emmanuelkss/notebot/actions/workflows/tests.yml/badge.svg)](https://github.com/Emmanuelkss/notebot/actions/workflows/tests.yml)
+
 **Un assistant de révision propulsé par Claude qui répond à tes questions à partir de tes propres notes de cours.**
 
 NoteBot est un agent IA en ligne de commande. Au lieu de répondre de mémoire, il **consulte d'abord tes fichiers de notes** : il les liste, y cherche des mots-clés et les lit, puis construit sa réponse en indiquant le fichier sur lequel il s'appuie. Il garde le fil de la conversation, ce qui permet d'enchaîner les questions comme avec un tuteur.
@@ -156,6 +158,8 @@ notebot/
 ├── script.py     # Agent : outils, boucle d'agent, conversation, quiz, fiches et interface console
 ├── push.py       # Commit et push sur GitHub en une commande
 ├── requirements.txt  # Dépendances Python (anthropic, pypdf)
+├── tests/        # Tests automatiques (unittest), sans appel à l'API
+├── .github/workflows/tests.yml  # Lance les tests sur GitHub à chaque push
 ├── notes/        # Tes fichiers de notes (.txt, .md, .pdf), non versionnés
 ├── fiches/       # Fiches de révision générées, non versionnées
 ├── cartes/        # Paquets de cartes mémoire, non versionnés
@@ -170,7 +174,16 @@ notebot/
 - [ ] Interface web de chat
 - [x] Prise en charge des notes en PDF
 - [x] Génération de quiz et de fiches de révision
+- [x] Tests automatiques et intégration continue
 - [ ] Déploiement en ligne
+
+## Tests
+
+```bash
+python -m unittest -v
+```
+
+Les 41 tests couvrent la lecture des notes, la boucle d'agent, les quiz, la progression, la révision espacée, les fiches, l'export et les cartes mémoire. Ils remplacent l'API par un faux client : ils ne coûtent rien, ne demandent pas de clé et s'exécutent en moins d'une seconde. Sur GitHub, ils tournent automatiquement à chaque push avec Python 3.11, 3.12 et 3.13.
 
 ## Publier tes changements
 

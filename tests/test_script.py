@@ -1,0 +1,429 @@
+"""
+Tests de NoteBot. Aucun ne fait d'appel réel à l'API : un faux client renvoie
+des réponses préparées à l'avance.
+
+Lancer les tests depuis la racine du projet :
+    python -m unittest -v
+"""
+
+import datetime as dt
+import json
+import sys
+import tempfile
+import types
+import unittest
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+import script as s  # noqa: E402
+
+
+# --------------------------------------------------------------------------
+# Outils de test
+# --------------------------------------------------------------------------
+
+def objet(**champs):
+    return types.SimpleNamespace(**champs)
+
+
+def bloc_texte(texte):
+    return objet(type="text", text=texte)
+
+
+def bloc_outil(nom, arguments, identifiant="t1"):
+    return objet(type="tool_use", id=identifiant, name=nom, input=arguments)
+
+
+def reponse_api(*blocs, stop="end_turn", entree=10, sortie=5):
+    return objet(stop_reason=stop, content=list(blocs),
+                 usage=objet(input_tokens=entree, output_tokens=sortie))
+
+
+class FauxClient:
+    """Imite client.messages.create : renvoie les réponses données, dans l'ordre,
+    et garde une copie des messages reçus à chaque appel."""
+
+    def __init__(self, *reponses):
+        self.reponses = list(reponses)
+        self.recus = []
+        self.messages = objet(create=self._create)
+
+    def _create(self, **arguments):
+        self.recus.append(list(arguments["messages"]))
+        if callable(self.reponses[0]):
+            return self.reponses[0](arguments["messages"])
+        return self.reponses.pop(0)
+
+
+class AvecDossierTemporaire(unittest.TestCase):
+    """Fait pointer tous les dossiers et fichiers de NoteBot vers un dossier temporaire."""
+
+    CHEMINS = ("DOSSIER", "FICHES", "CONVERSATIONS", "CARTES", "PROGRES")
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.racine = Path(self._tmp.name)
+        self._anciens = {nom: getattr(s, nom) for nom in self.CHEMINS}
+        s.DOSSIER = self.racine / "notes"
+        s.FICHES = self.racine / "fiches"
+        s.CONVERSATIONS = self.racine / "conversations"
+        s.CARTES = self.racine / "cartes"
+        s.PROGRES = self.racine / "progres.json"
+        s.DOSSIER.mkdir()
+        self._consommation = s.CONSOMMATION
+        s.CONSOMMATION = s.Consommation()
+
+    def tearDown(self):
+        for nom, valeur in self._anciens.items():
+            setattr(s, nom, valeur)
+        s.CONSOMMATION = self._consommation
+        self._tmp.cleanup()
+
+    def note(self, nom, contenu):
+        chemin = s.DOSSIER / nom
+        chemin.write_text(contenu, encoding="utf-8")
+        return chemin
+
+
+# --------------------------------------------------------------------------
+# Lecture des notes et outils
+# --------------------------------------------------------------------------
+
+class TestNotes(AvecDossierTemporaire):
+    def test_lister_ignore_les_extensions_non_prises_en_charge(self):
+        self.note("b.md", "x")
+        self.note("a.txt", "x")
+        self.note("image.png", "x")
+        self.assertEqual(s.lister_fichiers(), "a.txt\nb.md")
+
+    def test_lister_sans_notes(self):
+        self.assertEqual(s.lister_fichiers(), "Aucune note disponible.")
+
+    def test_lire_fichier(self):
+        self.note("a.txt", "bonjour")
+        self.assertEqual(s.lire_fichier("a.txt"), "bonjour")
+
+    def test_lire_fichier_refuse_de_sortir_du_dossier(self):
+        (self.racine / "secret.txt").write_text("secret")
+        self.assertEqual(s.lire_fichier("../secret.txt"), "Erreur : fichier non autorisé.")
+
+    def test_lire_fichier_absent(self):
+        self.assertIn("n'existe pas", s.lire_fichier("absent.txt"))
+
+    def test_lire_fichier_tronque_les_longues_notes(self):
+        self.note("long.txt", "x" * (s.MAX_CARACTERES + 10))
+        texte = s.lire_fichier("long.txt")
+        self.assertTrue(texte.endswith("[... contenu tronqué]"))
+        self.assertEqual(texte.count("x"), s.MAX_CARACTERES)
+
+    def test_chercher_sans_tenir_compte_des_majuscules(self):
+        self.note("pointeurs.txt", "Les pointeurs\nAprès delete, mettre à NullPtr\n")
+        self.assertEqual(s.chercher("nullptr"), "pointeurs.txt:2: Après delete, mettre à NullPtr")
+
+    def test_chercher_sans_resultat(self):
+        self.note("a.txt", "rien")
+        self.assertEqual(s.chercher("avl"), "Aucun résultat pour 'avl'.")
+
+    def test_chercher_vide(self):
+        self.assertEqual(s.chercher("  "), "Erreur : texte de recherche vide.")
+
+    def test_executer_outil_inconnu_ou_mauvais_arguments(self):
+        self.assertIn("outil inconnu", s.executer_outil("effacer", {}))
+        self.assertTrue(s.executer_outil("lire_fichier", {"mauvais": 1}).startswith("Erreur"))
+
+    def test_recherche_rapide_conseille_quand_rien_nest_trouve(self):
+        self.note("a.txt", "rien")
+        self.assertIn("Astuce", s.recherche_rapide("  avl  "))
+        self.assertIn("Précise", s.recherche_rapide(""))
+
+    def test_resume_notes(self):
+        self.assertIn("Aucune note", s.resume_notes())
+        self.note("a.txt", "x" * 2048)
+        self.assertIn("a.txt (2,0 Ko", s.resume_notes())
+
+    def test_taille_lisible(self):
+        self.assertEqual(s.taille_lisible(500), "500 o")
+        self.assertEqual(s.taille_lisible(1536), "1,5 Ko")
+        self.assertEqual(s.taille_lisible(3 * 1024 ** 2), "3,0 Mo")
+
+
+# --------------------------------------------------------------------------
+# Échange avec l'API (faux client)
+# --------------------------------------------------------------------------
+
+class TestRepondre(AvecDossierTemporaire):
+    def test_appel_d_outil_puis_reponse_finale(self):
+        self.note("a.txt", "contenu")
+        client = FauxClient(
+            reponse_api(bloc_outil("lister_fichiers", {}), stop="tool_use"),
+            reponse_api(bloc_texte("Tu as a.txt.")),
+        )
+        messages = [{"role": "user", "content": "Quelles notes ?"}]
+        texte, outils = s.repondre(messages, client)
+        self.assertEqual(texte, "Tu as a.txt.")
+        self.assertEqual(outils, [{"nom": "lister_fichiers", "arguments": {}}])
+        resultat = client.recus[1][-1]["content"][0]
+        self.assertEqual((resultat["type"], resultat["content"]), ("tool_result", "a.txt"))
+
+    def test_reponse_coupee_ne_garde_pas_l_appel_d_outil(self):
+        client = FauxClient(reponse_api(bloc_texte("Début"), bloc_outil("chercher", {"texte": "x"}),
+                                        stop="max_tokens"))
+        messages = [{"role": "user", "content": "?"}]
+        texte, _ = s.repondre(messages, client)
+        self.assertIn("Réponse coupée", texte)
+        self.assertTrue(all(b.type == "text" for b in messages[-1]["content"]))
+
+    def test_trop_d_etapes(self):
+        client = FauxClient(lambda _: reponse_api(bloc_outil("lister_fichiers", {}), stop="tool_use"))
+        with self.assertRaises(s.TropDEtapes):
+            s.repondre([{"role": "user", "content": "?"}], client)
+
+    def test_consommation_additionnee(self):
+        client = FauxClient(
+            reponse_api(bloc_outil("lister_fichiers", {}), stop="tool_use", entree=100, sortie=20),
+            reponse_api(bloc_texte("ok"), entree=150, sortie=30),
+        )
+        s.repondre([{"role": "user", "content": "?"}], client)
+        self.assertEqual((s.CONSOMMATION.appels, s.CONSOMMATION.entree, s.CONSOMMATION.sortie), (2, 250, 50))
+
+    def test_conversation_annule_la_question_en_cas_d_erreur(self):
+        def erreur(_):
+            raise RuntimeError("panne")
+        conversation = s.Conversation(FauxClient(erreur))
+        with self.assertRaises(RuntimeError):
+            conversation.envoyer("Question")
+        self.assertEqual(conversation.messages, [])
+
+    def test_conversation_limite_l_historique(self):
+        conversation = s.Conversation(FauxClient(lambda _: reponse_api(bloc_texte("ok"))))
+        for i in range(s.MAX_QUESTIONS + 3):
+            conversation.envoyer(f"Question {i}")
+        questions = [m for m in conversation.messages if m["role"] == "user"]
+        self.assertEqual(len(questions), s.MAX_QUESTIONS)
+        self.assertEqual(questions[-1]["content"], f"Question {s.MAX_QUESTIONS + 2}")
+
+
+class TestConsommation(unittest.TestCase):
+    def test_cout_et_resume(self):
+        c = s.Consommation()
+        self.assertIn("Aucun appel", c.resume())
+        c.ajouter(objet(input_tokens=2000, output_tokens=400, cache_read_input_tokens=700))
+        c.ajouter(None)
+        self.assertEqual((c.appels, c.entree, c.sortie), (2, 2700, 400))
+        self.assertAlmostEqual(c.cout(3, 15), 0.0141)
+        self.assertIn("0,0141 $", c.resume(3, 15))
+        self.assertIn("NOTEBOT_PRIX_ENTREE", c.resume())
+
+    def test_prix_env(self):
+        anciens = dict(s.os.environ)
+        try:
+            for valeur, attendu in (("3,5", 3.5), ("15", 15.0), ("abc", None), ("-1", None), ("", None)):
+                s.os.environ["NOTEBOT_TEST_PRIX"] = valeur
+                self.assertEqual(s.prix_env("NOTEBOT_TEST_PRIX"), attendu, valeur)
+        finally:
+            s.os.environ.clear()
+            s.os.environ.update(anciens)
+
+
+# --------------------------------------------------------------------------
+# Quiz
+# --------------------------------------------------------------------------
+
+class TestQuiz(AvecDossierTemporaire):
+    def test_lire_verdict(self):
+        self.assertEqual(s.lire_verdict("Verdict : correct\nBravo"), "correct")
+        self.assertEqual(s.lire_verdict("**Verdict :** Partiel"), "partiel")
+        self.assertEqual(s.lire_verdict("verdict:incorrect"), "incorrect")
+        self.assertIsNone(s.lire_verdict("Bonne réponse !"))
+
+    def test_score(self):
+        self.assertEqual(s.points_quiz(["correct", "partiel", None, "incorrect"]), (1.5, 3))
+        self.assertIn("1.5/3 (50 %)", s.resume_score(["correct", "partiel", "incorrect"]))
+        self.assertIn("Parfait", s.resume_score(["correct"]))
+        self.assertIn("aucune réponse notée", s.resume_score([None]))
+
+    def test_lire_commande_quiz(self):
+        self.assertEqual(s.lire_commande_quiz(""), ("normal", ""))
+        self.assertEqual(s.lire_commande_quiz(" AVL "), ("normal", "AVL"))
+        self.assertEqual(s.lire_commande_quiz("Difficile les AVL"), ("difficile", "les AVL"))
+        self.assertEqual(s.lire_commande_quiz("facile"), ("facile", ""))
+        self.assertEqual(s.lire_commande_quiz("difficiles AVL"), ("normal", "difficiles AVL"))
+
+    def test_consignes_selon_le_niveau(self):
+        self.assertEqual(s.demande_question(1, 5, "AVL"), s.demande_question(1, 5, "AVL", "normal"))
+        self.assertIn("Niveau difficile", s.demande_question(1, 5, "AVL", "difficile"))
+        self.assertIn("indulgent", s.demande_correction("x", "facile"))
+
+    def test_lancer_quiz(self):
+        def reponses(messages):
+            dernier = messages[-1]["content"]
+            if dernier.startswith("Ma réponse"):
+                return reponse_api(bloc_texte("Verdict : partiel\nPresque."))
+            return reponse_api(bloc_texte("Pourquoi rééquilibrer un AVL ?"))
+        client = FauxClient(reponses)
+        conversation = s.Conversation(client)
+        saisies = iter(["pour rester en O(log n)", "", "stop"])
+        affiche = []
+        verdicts = s.lancer_quiz(conversation, "AVL", nombre=5, demander=lambda _: next(saisies),
+                                 afficher=lambda *a: affiche.append(" ".join(map(str, a))), niveau="difficile")
+        self.assertEqual(verdicts, ["partiel", "partiel"])  # 'stop' arrête avant la 3e correction
+        self.assertTrue(any("niveau difficile" in ligne for ligne in affiche))
+        envoyes = [m["content"] for m in conversation.messages if m["role"] == "user"]
+        self.assertTrue(envoyes[3].startswith("Ma réponse : je ne sais pas"))  # réponse vide
+
+
+# --------------------------------------------------------------------------
+# Progression et révision espacée
+# --------------------------------------------------------------------------
+
+def le(jour):
+    return dt.datetime(2026, 11, jour, 9)
+
+
+class TestProgression(AvecDossierTemporaire):
+    def test_enregistrer_et_charger(self):
+        self.assertFalse(s.enregistrer_quiz("x", [None]))
+        self.assertTrue(s.enregistrer_quiz("AVL", ["correct", "partiel"], date=le(20), niveau="facile"))
+        self.assertTrue(s.enregistrer_quiz("", ["incorrect"], date=le(21)))
+        historique = s.charger_progres()
+        self.assertEqual(historique[0], {"date": "2026-11-20T09:00", "sujet": "AVL", "points": 1.5,
+                                         "total": 2, "niveau": "facile"})
+        self.assertEqual(historique[1]["sujet"], s.SUJET_GENERAL)
+
+    def test_fichier_abime(self):
+        s.PROGRES.write_text("{pas du json")
+        self.assertEqual(s.charger_progres(), [])
+        s.PROGRES.write_text(json.dumps([{"sujet": "x"}, {"sujet": "y", "points": 1, "total": 0}]))
+        self.assertEqual(s.charger_progres(), [])
+
+    def test_resume_progres(self):
+        self.assertIn("Aucun quiz", s.resume_progres([]))
+        s.enregistrer_quiz("Pointeurs", ["incorrect", "correct", "incorrect"], date=le(20))
+        s.enregistrer_quiz("pointeurs", ["correct", "correct", "partiel"], date=le(21))
+        s.enregistrer_quiz("AVL", ["incorrect", "partiel"], date=le(21))
+        texte = s.resume_progres(s.charger_progres())
+        self.assertLess(texte.index("AVL"), texte.index("pointeurs"))  # le plus faible d'abord
+        self.assertIn("83 % au dernier quiz, meilleur 83 % (2 quiz)  ↑ +50", texte)
+        self.assertIn("À réviser en priorité : AVL", texte)
+
+    def test_intervalle_selon_score_et_niveau(self):
+        attendus = {(40, "difficile"): 1, (70, None): 3, (70, "facile"): 2, (90, "difficile"): 10,
+                    (100, "facile"): 7, (100, "normal"): 14, (100, "difficile"): 21, (100, "inconnu"): 14}
+        for (score, niveau), jours in attendus.items():
+            self.assertEqual(s.intervalle(score, niveau), jours, (score, niveau))
+
+    def test_sujets_a_revoir(self):
+        s.enregistrer_quiz("Tri", ["correct"], date=le(20), niveau="facile")      # dû le 27
+        s.enregistrer_quiz("AVL", ["correct"], date=le(20), niveau="difficile")   # dû le 11 décembre
+        s.enregistrer_quiz("Graphes", ["incorrect"], date=le(25))                 # dû le 26
+        s.enregistrer_quiz("Graphes", ["correct"], date=le(27))                   # le plus récent compte : 11 décembre
+        s.enregistrer_quiz("", ["incorrect"], date=le(1))                         # « sujets variés » ignoré
+        a_revoir = s.sujets_a_revoir(s.charger_progres(), dt.date(2026, 11, 28))
+        self.assertEqual(a_revoir, [("Tri", 100, 1)])
+        self.assertIn("quiz revoir", s.resume_revision(a_revoir))
+        self.assertIn("Rien à revoir", s.resume_revision([]))
+
+
+# --------------------------------------------------------------------------
+# Fiches, export et cartes mémoire
+# --------------------------------------------------------------------------
+
+class TestFiches(AvecDossierTemporaire):
+    def test_nom_fiche(self):
+        self.assertEqual(s.nom_fiche("Les pointeurs C++"), "les-pointeurs-c")
+        self.assertEqual(s.nom_fiche("Récursivité !"), "recursivite")
+        self.assertEqual(s.nom_fiche("???"), "fiche")
+
+    def test_nettoyer_fiche(self):
+        brut = "Voici ta fiche sur C# :\n```markdown\n# Fiche : C#\n## L'essentiel\n- a\n```"
+        self.assertEqual(s.nettoyer_fiche(brut), "# Fiche : C#\n## L'essentiel\n- a\n")
+
+    def test_chemin_libre_n_ecrase_jamais(self):
+        s.FICHES.mkdir()
+        (s.FICHES / "avl.md").write_text("x")
+        (s.FICHES / "avl-2.md").write_text("x")
+        self.assertEqual(s.chemin_libre("avl").name, "avl-3.md")
+
+    def test_creer_fiche(self):
+        client = FauxClient(reponse_api(bloc_texte("# Fiche : AVL\n## L'essentiel\n- équilibré")))
+        chemin = s.creer_fiche("AVL", client, afficher=lambda *a: None)
+        self.assertEqual(chemin.read_text(encoding="utf-8"), "# Fiche : AVL\n## L'essentiel\n- équilibré\n")
+        client = FauxClient(reponse_api(bloc_texte(s.AUCUNE_NOTE)))
+        self.assertIsNone(s.creer_fiche("Chimie", client, afficher=lambda *a: None))
+
+
+class TestExport(AvecDossierTemporaire):
+    def test_exporter_conversation(self):
+        def reponses(messages):
+            if messages[-1]["content"] == "Où est nullptr ?":
+                return reponse_api(bloc_texte("Je cherche..."), bloc_outil("chercher", {"texte": "nullptr"}),
+                                   stop="tool_use")
+            return reponse_api(bloc_texte("Dans pointeurs.txt."))
+        conversation = s.Conversation(FauxClient(reponses))
+        self.assertIsNone(s.exporter_conversation(conversation))
+        conversation.envoyer("Où est nullptr ?")
+        conversation.envoyer("Mode quiz, question 2 sur 5, sur « AVL ». Consulte mes notes...")
+        date = dt.datetime(2026, 11, 30, 15, 6)
+        chemin = s.exporter_conversation(conversation, date=date)
+        self.assertEqual(chemin.name, "2026-11-30_15h06.md")
+        self.assertEqual(s.exporter_conversation(conversation, date=date).name, "2026-11-30_15h06-2.md")
+        texte = chemin.read_text(encoding="utf-8")
+        self.assertIn("## Toi\n\nOù est nullptr ?\n\n## NoteBot\n\nDans pointeurs.txt.", texte)
+        self.assertIn("*Quiz : question 2 sur 5*", texte)
+        self.assertNotIn("Je cherche", texte)
+
+
+class TestCartes(AvecDossierTemporaire):
+    TEXTE = ("Voici tes cartes :\n\n"
+             "**Q : Qu'est-ce qu'un pointeur ?**\nR : Une adresse mémoire\n(pointeurs.txt).\n\n"
+             "1. Q : Que faire après delete ?\nR : Mettre à nullptr (pointeurs.txt).\n"
+             "Q : Carte sans réponse\n"
+             "Q: Différence entre * et & ?\nR: * déréférence, & donne l'adresse.")
+
+    def test_lire_cartes(self):
+        cartes = s.lire_cartes(self.TEXTE)
+        self.assertEqual([c["question"] for c in cartes],
+                         ["Qu'est-ce qu'un pointeur ?", "Que faire après delete ?", "Différence entre * et & ?"])
+        self.assertEqual(cartes[0]["reponse"], "Une adresse mémoire (pointeurs.txt).")
+
+    def test_creer_puis_reviser_sans_api(self):
+        client = FauxClient(reponse_api(bloc_texte(self.TEXTE)))
+        paquet = s.creer_paquet("Les pointeurs", client, afficher=lambda *a: None)
+        chemin = s.chemin_paquet("Les pointeurs")
+        self.assertEqual(chemin.name, "les-pointeurs.json")
+
+        saisies = iter(["", "o", "", "peut-être", "n", "stop"])
+        self.assertEqual(s.reviser_paquet(paquet, demander=lambda _: next(saisies), afficher=lambda *a: None),
+                         (1, 2))
+        s.sauver_paquet(paquet, chemin)
+        recharge = s.charger_paquet(chemin)
+        self.assertEqual([(c["sue"], c["ratee"]) for c in recharge["cartes"]], [(1, 0), (0, 1), (0, 0)])
+        # la carte ratée passe en premier, puis celle jamais vue, puis celle sue
+        self.assertEqual([c["question"][:3] for c in s.ordre_revision(recharge["cartes"])], ["Que", "Dif", "Qu'"])
+        self.assertEqual(len(client.recus), 1)
+        self.assertIn("Les pointeurs (3 cartes, 1 à retravailler, 1 jamais vue)", s.resume_paquets())
+
+    def test_paquet_abime_ou_vide(self):
+        self.assertIsNone(s.charger_paquet(self.racine / "absent.json"))
+        chemin = self.racine / "paquet.json"
+        chemin.write_text("[1]")
+        self.assertIsNone(s.charger_paquet(chemin))
+        chemin.write_text(json.dumps({"sujet": "x", "cartes": [{"question": "q"}]}))
+        self.assertIsNone(s.charger_paquet(chemin))
+
+    def test_sujet_absent_des_notes(self):
+        client = FauxClient(reponse_api(bloc_texte(s.AUCUNE_NOTE)))
+        self.assertIsNone(s.creer_paquet("Chimie", client, afficher=lambda *a: None))
+        self.assertFalse(s.chemin_paquet("Chimie").exists())
+
+
+class TestAide(unittest.TestCase):
+    def test_toutes_les_commandes_sont_listees(self):
+        aide = s.texte_aide()
+        for commande in ("quiz revoir", "cartes <sujet>", "fiche <sujet>", "cherche <mot>", "progres",
+                         "revoir", "conso", "export", "reset", "quitter"):
+            self.assertIn(commande, aide)
+
+
+if __name__ == "__main__":
+    unittest.main()
