@@ -46,7 +46,8 @@ SYSTEME = (
 OUTILS = [
     {
         "name": "lister_fichiers",
-        "description": "Liste les fichiers de notes disponibles (.txt, .md et .pdf).",
+        "description": "Liste les fichiers de notes disponibles (.txt, .md et .pdf), sous-dossiers compris. "
+                       "Les notes rangées dans un sous-dossier apparaissent avec leur chemin, ex. 'INF1120/pointeurs.txt'.",
         "input_schema": {"type": "object", "properties": {}},
     },
     {
@@ -54,7 +55,7 @@ OUTILS = [
         "description": "Retourne le contenu complet d'un fichier de notes. Pour un PDF, le texte est découpé avec des marqueurs [Page N].",
         "input_schema": {
             "type": "object",
-            "properties": {"nom": {"type": "string", "description": "Nom du fichier, ex. 'pointeurs.txt' ou 'chapitre2.pdf'"}},
+            "properties": {"nom": {"type": "string", "description": "Nom du fichier tel que donné par lister_fichiers, ex. 'pointeurs.txt' ou 'INF1120/chapitre2.pdf'"}},
             "required": ["nom"],
         },
     },
@@ -78,10 +79,34 @@ class ErreurLecture(Exception):
     """Une note existe mais son texte ne peut pas être extrait (PDF protégé, corrompu, etc.)."""
 
 
+def nom_note(chemin):
+    """Nom d'une note relatif au dossier des notes, avec des « / » : 'INF1120/pointeurs.txt'."""
+    return chemin.relative_to(DOSSIER).as_posix()
+
+
+def note_autorisee(chemin):
+    """Vrai si `chemin` (déjà résolu) est une note que NoteBot a le droit de lire : dans le dossier
+    des notes (sous-dossiers compris), avec une extension prise en charge, sans dossier ou fichier
+    caché. Un lien qui mène hors du dossier des notes est refusé, car `resolve()` suit les liens."""
+    if not chemin.is_relative_to(DOSSIER) or chemin == DOSSIER:
+        return False
+    if any(partie.startswith(".") for partie in chemin.relative_to(DOSSIER).parts):
+        return False
+    return chemin.suffix.lower() in EXTENSIONS
+
+
 def fichiers_notes():
+    """Toutes les notes, sous-dossiers compris, triées par chemin."""
     if not DOSSIER.is_dir():
         return []
-    return sorted(f for f in DOSSIER.iterdir() if f.is_file() and f.suffix.lower() in EXTENSIONS)
+    notes = []
+    for fichier in DOSSIER.rglob("*"):
+        try:
+            if fichier.is_file() and note_autorisee(fichier.resolve()):
+                notes.append(fichier)
+        except OSError:
+            continue  # lien cassé ou fichier inaccessible
+    return sorted(notes, key=lambda f: nom_note(f).lower())
 
 
 # --------------------------------------------------------------------------
@@ -136,16 +161,25 @@ def texte_note(chemin):
 
 
 def lister_fichiers():
-    noms = [f.name for f in fichiers_notes()]
+    noms = [nom_note(f) for f in fichiers_notes()]
     return "\n".join(noms) if noms else "Aucune note disponible."
 
 
 def lire_fichier(nom):
     chemin = (DOSSIER / nom).resolve()
-    if chemin.parent != DOSSIER or chemin.suffix.lower() not in EXTENSIONS:
+    if not note_autorisee(chemin):
         return "Erreur : fichier non autorisé."
     if not chemin.is_file():
-        return f"Erreur : '{nom}' n'existe pas."
+        # Nom donné sans son dossier (ex. 'pointeurs.txt' pour 'INF1120/pointeurs.txt') :
+        # on le retrouve s'il n'y a aucune ambiguïté.
+        homonymes = [f for f in fichiers_notes() if f.name.lower() == Path(nom).name.lower()]
+        if "/" not in nom and "\\" not in nom and len(homonymes) == 1:
+            chemin = homonymes[0].resolve()
+        elif len(homonymes) > 1:
+            return (f"Erreur : plusieurs notes s'appellent '{Path(nom).name}' : "
+                    f"{', '.join(nom_note(f) for f in homonymes)}. Précise le dossier.")
+        else:
+            return f"Erreur : '{nom}' n'existe pas."
     texte = texte_note(chemin)
     if len(texte) > MAX_CARACTERES:
         return texte[:MAX_CARACTERES] + "\n[... contenu tronqué]"
@@ -162,13 +196,13 @@ def chercher(texte):
         try:
             morceaux = sections(fichier)
         except ErreurLecture:
-            illisibles.append(fichier.name)
+            illisibles.append(nom_note(fichier))
             continue
         for page, contenu in morceaux:
             for numero, ligne in enumerate(contenu.splitlines(), start=1):
                 if cible in ligne.lower():
                     position = f"page {page}" if page else str(numero)
-                    resultats.append(f"{fichier.name}:{position}: {ligne.strip()}")
+                    resultats.append(f"{nom_note(fichier)}:{position}: {ligne.strip()}")
                     if len(resultats) >= MAX_RESULTATS:
                         return "\n".join(resultats) + f"\n[... limité aux {MAX_RESULTATS} premiers résultats]"
     texte_final = "\n".join(resultats) if resultats else f"Aucun résultat pour '{texte}'."
@@ -206,7 +240,7 @@ def resume_notes():
                     details.append("aucun texte (PDF numérisé ?)")
             except ErreurLecture as erreur:
                 details.append(f"illisible : {erreur}")
-        lignes.append(f"- {chemin.name} ({', '.join(details)})")
+        lignes.append(f"- {nom_note(chemin)} ({', '.join(details)})")
     return "\n".join(lignes)
 
 

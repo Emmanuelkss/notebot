@@ -81,6 +81,7 @@ class AvecDossierTemporaire(unittest.TestCase):
 
     def note(self, nom, contenu):
         chemin = s.DOSSIER / nom
+        chemin.parent.mkdir(parents=True, exist_ok=True)
         chemin.write_text(contenu, encoding="utf-8")
         return chemin
 
@@ -145,6 +146,59 @@ class TestNotes(AvecDossierTemporaire):
         self.assertEqual(s.taille_lisible(500), "500 o")
         self.assertEqual(s.taille_lisible(1536), "1,5 Ko")
         self.assertEqual(s.taille_lisible(3 * 1024 ** 2), "3,0 Mo")
+
+
+class TestSousDossiers(AvecDossierTemporaire):
+    def setUp(self):
+        super().setUp()
+        self.note("intro.txt", "Bienvenue")
+        self.note("INF1120/pointeurs.txt", "Après delete, mettre à nullptr")
+        self.note("INF1120/tp/enonce.md", "Le TP parle de nullptr")
+        self.note("MAT1600/matrices.md", "Produit matriciel")
+        self.note(".cache/secret.txt", "nullptr caché")
+        self.note("INF1120/.brouillon.txt", "nullptr caché")
+
+    def test_lister_avec_les_chemins_sans_fichiers_caches(self):
+        self.assertEqual(s.lister_fichiers().splitlines(),
+                         ["INF1120/pointeurs.txt", "INF1120/tp/enonce.md", "intro.txt", "MAT1600/matrices.md"])
+
+    def test_lire_avec_le_chemin(self):
+        self.assertEqual(s.lire_fichier("INF1120/tp/enonce.md"), "Le TP parle de nullptr")
+
+    def test_lire_avec_le_nom_seul_si_aucune_ambiguite(self):
+        self.assertEqual(s.lire_fichier("pointeurs.txt"), "Après delete, mettre à nullptr")
+
+    def test_nom_ambigu(self):
+        self.note("MAT1600/pointeurs.txt", "autre")
+        message = s.lire_fichier("pointeurs.txt")
+        self.assertIn("plusieurs notes", message)
+        self.assertIn("INF1120/pointeurs.txt, MAT1600/pointeurs.txt", message)
+
+    def test_fichiers_caches_refuses(self):
+        self.assertEqual(s.lire_fichier(".cache/secret.txt"), "Erreur : fichier non autorisé.")
+        self.assertEqual(s.lire_fichier("INF1120/.brouillon.txt"), "Erreur : fichier non autorisé.")
+
+    def test_sortie_du_dossier_refusee(self):
+        (self.racine / "secret.txt").write_text("secret")
+        for nom in ("INF1120/../../secret.txt", str(self.racine / "secret.txt"), ".", "INF1120"):
+            self.assertEqual(s.lire_fichier(nom), "Erreur : fichier non autorisé.", nom)
+
+    @unittest.skipIf(sys.platform == "win32", "les liens symboliques demandent des droits sous Windows")
+    def test_lien_vers_l_exterieur_ignore(self):
+        (self.racine / "dehors.txt").write_text("nullptr de dehors")
+        (s.DOSSIER / "lien.txt").symlink_to(self.racine / "dehors.txt")
+        self.assertNotIn("lien.txt", s.lister_fichiers())
+        self.assertEqual(s.lire_fichier("lien.txt"), "Erreur : fichier non autorisé.")
+
+    def test_chercher_donne_le_chemin(self):
+        self.assertEqual(s.chercher("nullptr").splitlines(),
+                         ["INF1120/pointeurs.txt:1: Après delete, mettre à nullptr",
+                          "INF1120/tp/enonce.md:1: Le TP parle de nullptr"])
+
+    def test_resume_notes_avec_les_chemins(self):
+        texte = s.resume_notes()
+        self.assertIn("4 notes", texte)
+        self.assertIn("- INF1120/tp/enonce.md (", texte)
 
 
 # --------------------------------------------------------------------------

@@ -43,7 +43,8 @@ NoteBot : Question 1 : ...
 - **Conversation continue** : le bot se souvient des questions précédentes. La commande `reset` repart de zéro.
 - **Coûts maîtrisés** : l'historique est limité aux 20 dernières questions, et le nombre d'étapes par réponse est plafonné.
 - **Robuste** : si un appel à l'API échoue, l'échange raté est annulé proprement et la conversation reste utilisable.
-- **Sécuritaire** : l'agent n'a accès qu'au dossier `notes/`, en lecture seule. Les chemins comme `../` sont refusés.
+- **Notes rangées par cours** : tu peux organiser `notes/` en sous-dossiers (`notes/INF1120/pointeurs.txt`, `notes/MAT1600/matrices.pdf`...). NoteBot les parcourt tous et cite chaque note avec son chemin. Les dossiers et fichiers cachés (qui commencent par un point) sont ignorés.
+- **Sécuritaire** : l'agent n'a accès qu'au dossier `notes/` et à ses sous-dossiers, en lecture seule. Les chemins comme `../` et les liens qui mènent hors du dossier sont refusés.
 - **Notes en PDF** : NoteBot lit aussi tes PDF (diapos, notes exportées). Il cite la page où il a trouvé l'information, par exemple `chapitre3.pdf:page 4`. Les PDF protégés par mot de passe, abîmés ou numérisés (images sans texte) sont signalés clairement au lieu de faire planter le bot.
 - Formats acceptés : `.txt`, `.md` et `.pdf`.
 
@@ -125,7 +126,7 @@ Pour réduire les coûts, utilise `NOTEBOT_MODELE=claude-haiku-5-5`. Les prix de
 
 ## Utilisation
 
-1. Place tes notes (`.txt`, `.md` ou `.pdf`) dans le dossier `notes/`. Il est créé automatiquement au premier lancement.
+1. Place tes notes (`.txt`, `.md` ou `.pdf`) dans le dossier `notes/`, directement ou dans des sous-dossiers par cours. Il est créé automatiquement au premier lancement.
 2. Lance NoteBot :
 
 ```bash
@@ -160,7 +161,7 @@ notebot/
 ├── requirements.txt  # Dépendances Python (anthropic, pypdf)
 ├── tests/        # Tests automatiques (unittest), sans appel à l'API
 ├── .github/workflows/tests.yml  # Lance les tests sur GitHub à chaque push
-├── notes/        # Tes fichiers de notes (.txt, .md, .pdf), non versionnés
+├── notes/        # Tes fichiers de notes (.txt, .md, .pdf), sous-dossiers acceptés, non versionnés
 ├── fiches/       # Fiches de révision générées, non versionnées
 ├── cartes/        # Paquets de cartes mémoire, non versionnés
 ├── conversations/  # Conversations exportées, non versionnées
@@ -183,7 +184,7 @@ notebot/
 python -m unittest -v
 ```
 
-Les 41 tests couvrent la lecture des notes, la boucle d'agent, les quiz, la progression, la révision espacée, les fiches, l'export et les cartes mémoire. Ils remplacent l'API par un faux client : ils ne coûtent rien, ne demandent pas de clé et s'exécutent en moins d'une seconde. Sur GitHub, ils tournent automatiquement à chaque push avec Python 3.11, 3.12 et 3.13.
+Les 50 tests couvrent la lecture des notes (sous-dossiers et sécurité compris), la boucle d'agent, les quiz, la progression, la révision espacée, les fiches, l'export et les cartes mémoire. Ils remplacent l'API par un faux client : ils ne coûtent rien, ne demandent pas de clé et s'exécutent en moins d'une seconde. Sur GitHub, ils tournent automatiquement à chaque push avec Python 3.11, 3.12 et 3.13.
 
 ## Publier tes changements
 
