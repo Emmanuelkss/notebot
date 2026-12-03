@@ -43,6 +43,15 @@ SYSTEME = (
     "Réponds dans la langue de l'étudiant."
 )
 
+
+def systeme():
+    """Consignes envoyées à Claude, avec le cours actif s'il y en a un."""
+    if not COURS:
+        return SYSTEME
+    return (SYSTEME + f" L'étudiant révise en ce moment le cours « {COURS} » : seules les notes de ce cours "
+            "sont accessibles avec les outils. Si sa question porte sur un autre cours, dis-lui qu'il peut "
+            "taper 'cours tous' pour accéder à toutes ses notes.")
+
 OUTILS = [
     {
         "name": "lister_fichiers",
@@ -84,23 +93,35 @@ def nom_note(chemin):
     return chemin.relative_to(DOSSIER).as_posix()
 
 
-def note_autorisee(chemin):
+# Cours actif : chemin d'un sous-dossier de notes/ (ex. 'INF1120'), ou None pour toutes les notes.
+# Changé avec la commande 'cours'.
+COURS = None
+
+
+def dossier_actif():
+    return DOSSIER / COURS if COURS else DOSSIER
+
+
+def note_autorisee(chemin, limiter_au_cours=True):
     """Vrai si `chemin` (déjà résolu) est une note que NoteBot a le droit de lire : dans le dossier
     des notes (sous-dossiers compris), avec une extension prise en charge, sans dossier ou fichier
-    caché. Un lien qui mène hors du dossier des notes est refusé, car `resolve()` suit les liens."""
+    caché. Un lien qui mène hors du dossier des notes est refusé, car `resolve()` suit les liens.
+    Si un cours est actif, la note doit aussi être dans le dossier de ce cours."""
     if not chemin.is_relative_to(DOSSIER) or chemin == DOSSIER:
         return False
     if any(partie.startswith(".") for partie in chemin.relative_to(DOSSIER).parts):
+        return False
+    if limiter_au_cours and COURS and not chemin.is_relative_to(dossier_actif().resolve()):
         return False
     return chemin.suffix.lower() in EXTENSIONS
 
 
 def fichiers_notes():
-    """Toutes les notes, sous-dossiers compris, triées par chemin."""
-    if not DOSSIER.is_dir():
+    """Toutes les notes du cours actif (ou de tout le dossier), sous-dossiers compris, triées par chemin."""
+    if not dossier_actif().is_dir():
         return []
     notes = []
-    for fichier in DOSSIER.rglob("*"):
+    for fichier in dossier_actif().rglob("*"):
         try:
             if fichier.is_file() and note_autorisee(fichier.resolve()):
                 notes.append(fichier)
@@ -162,13 +183,18 @@ def texte_note(chemin):
 
 def lister_fichiers():
     noms = [nom_note(f) for f in fichiers_notes()]
-    return "\n".join(noms) if noms else "Aucune note disponible."
+    if noms:
+        return "\n".join(noms)
+    return f"Aucune note disponible dans le cours « {COURS} »." if COURS else "Aucune note disponible."
 
 
 def lire_fichier(nom):
     chemin = (DOSSIER / nom).resolve()
-    if not note_autorisee(chemin):
+    if not note_autorisee(chemin, limiter_au_cours=False):
         return "Erreur : fichier non autorisé."
+    if chemin.is_file() and not note_autorisee(chemin):
+        return (f"Erreur : '{nom}' ne fait pas partie du cours actif « {COURS} ». "
+                "L'étudiant peut taper 'cours tous' pour accéder à toutes ses notes.")
     if not chemin.is_file():
         # Nom donné sans son dossier (ex. 'pointeurs.txt' pour 'INF1120/pointeurs.txt') :
         # on le retrouve s'il n'y a aucune ambiguïté.
@@ -226,8 +252,8 @@ def resume_notes():
     """Liste les notes avec leur taille, leur date de modification et, pour un PDF, son nombre de pages."""
     fichiers = fichiers_notes()
     if not fichiers:
-        return f"Aucune note pour l'instant. Ajoute des fichiers .txt, .md ou .pdf dans : {DOSSIER}"
-    lignes = [f"{len(fichiers)} note{'s' if len(fichiers) > 1 else ''} dans {DOSSIER} :", ""]
+        return f"Aucune note pour l'instant. Ajoute des fichiers .txt, .md ou .pdf dans : {dossier_actif()}"
+    lignes = [f"{len(fichiers)} note{'s' if len(fichiers) > 1 else ''} dans {dossier_actif()} :", ""]
     for chemin in fichiers:
         infos = chemin.stat()
         details = [taille_lisible(infos.st_size),
@@ -337,7 +363,7 @@ def repondre(messages, client, max_tokens=MAX_TOKENS):
         reponse = client.messages.create(
             model=MODELE,
             max_tokens=max_tokens,
-            system=SYSTEME,
+            system=systeme(),
             tools=OUTILS,
             messages=messages,
         )
@@ -943,6 +969,76 @@ def resume_paquets(dossier=None):
 
 
 # --------------------------------------------------------------------------
+# Cours : limiter NoteBot aux notes d'un sous-dossier
+# --------------------------------------------------------------------------
+
+def liste_cours():
+    """Sous-dossiers directs de notes/ qui contiennent au moins une note : [(nom, nombre de notes)]."""
+    if not DOSSIER.is_dir():
+        return []
+    global COURS
+    ancien, COURS = COURS, None  # compter toutes les notes, quel que soit le cours actif
+    try:
+        comptes = {}
+        for note in fichiers_notes():
+            parties = note.relative_to(DOSSIER).parts
+            if len(parties) > 1:
+                comptes[parties[0]] = comptes.get(parties[0], 0) + 1
+    finally:
+        COURS = ancien
+    return sorted(comptes.items(), key=lambda x: x[0].lower())
+
+
+def trouver_cours(nom):
+    """Retourne le chemin relatif (avec « / ») du sous-dossier `nom`, en ignorant les majuscules,
+    ou None s'il n'existe pas. 'INF1120/tp' est accepté pour un sous-dossier plus profond."""
+    actuel = DOSSIER
+    for partie in Path(nom.strip().replace("\\", "/")).parts:
+        if partie in (".", "..") or partie.startswith(".") or not actuel.is_dir():
+            return None
+        trouves = [d for d in actuel.iterdir() if d.is_dir() and d.name.lower() == partie.lower()]
+        if not trouves:
+            return None
+        actuel = trouves[0]
+    if actuel == DOSSIER or not actuel.resolve().is_relative_to(DOSSIER):
+        return None
+    return actuel.relative_to(DOSSIER).as_posix()
+
+
+def resume_cours():
+    cours = liste_cours()
+    actif = f"Cours actif : {COURS}" if COURS else "Cours actif : aucun (toutes tes notes sont utilisées)"
+    if not cours:
+        return (f"{actif}\n\nAucun cours pour l'instant. Range tes notes dans des sous-dossiers de {DOSSIER} "
+                "(un par cours, ex. INF1120/) pour pouvoir choisir un cours.")
+    lignes = [actif, "", "Tes cours :"]
+    for nom, nombre in cours:
+        marque = "  ← actif" if COURS and COURS.split("/")[0] == nom else ""
+        lignes.append(f"- {nom} ({nombre} note{'s' if nombre > 1 else ''}){marque}")
+    lignes += ["", "Tape 'cours <nom>' pour choisir un cours, ou 'cours tous' pour toutes tes notes."]
+    return "\n".join(lignes)
+
+
+def changer_cours(nom):
+    """Change le cours actif et retourne le message à afficher."""
+    global COURS
+    nom = nom.strip()
+    if nom.lower() in ("tous", "toutes", "aucun"):
+        COURS = None
+        return "NoteBot utilise de nouveau toutes tes notes."
+    trouve = trouver_cours(nom)
+    if trouve is None:
+        noms = ", ".join(n for n, _ in liste_cours())
+        return f"Je ne trouve pas de cours « {nom} »." + (f" Tes cours : {noms}." if noms else "")
+    COURS = trouve
+    nombre = len(fichiers_notes())
+    message = f"Cours actif : {COURS} ({nombre} note{'s' if nombre > 1 else ''})."
+    if not nombre:
+        message += " Attention : ce dossier ne contient encore aucune note."
+    return message + " Les questions, quiz, fiches, cartes et recherches n'utilisent plus que ces notes."
+
+
+# --------------------------------------------------------------------------
 # Aide : toutes les commandes, regroupées par usage
 # --------------------------------------------------------------------------
 
@@ -957,6 +1053,8 @@ COMMANDES = [
         ("cartes <sujet>", "révise un paquet de cartes mémoire (créé avec l'API la première fois)", False),
         ("cartes", "liste tes paquets ; 'cartes refaire <sujet>' en génère un nouveau", False),
         ("cherche <mot>", "trouve le texte exact dans tes notes", False),
+        ("cours <nom>", "limite NoteBot aux notes d'un cours ('cours tous' pour tout reprendre)", False),
+        ("cours", "liste tes cours et indique le cours actif", False),
         ("notes", "liste tes fichiers de notes", False),
     ]),
     ("Suivre tes progrès", [
@@ -1000,11 +1098,17 @@ def main():
 
     while True:
         try:
-            question = input("\nToi : ").strip()
+            question = input(f"\n[{COURS}] Toi : " if COURS else "\nToi : ").strip()
         except (EOFError, KeyboardInterrupt):
             break
         if question.lower() in ("quitter", "exit", "q"):
             break
+        if question.lower() == "cours":
+            print("\n" + resume_cours())
+            continue
+        if question.lower().startswith("cours "):
+            print("\n" + changer_cours(question[6:]))
+            continue
         if question.lower() in ("aide", "help", "?"):
             print("\n" + texte_aide())
             continue
@@ -1101,7 +1205,7 @@ def main():
                 print("\nErreur :", erreur)
                 continue
             try:
-                if enregistrer_quiz(sujet, verdicts, niveau=niveau):
+                if enregistrer_quiz(sujet or COURS or "", verdicts, niveau=niveau):
                     print("Résultat enregistré. Tape 'progres' pour voir ton évolution.")
             except OSError as erreur:
                 print("\nImpossible d'enregistrer le résultat du quiz :", erreur)

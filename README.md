@@ -44,6 +44,7 @@ NoteBot : Question 1 : ...
 - **Coûts maîtrisés** : l'historique est limité aux 20 dernières questions, et le nombre d'étapes par réponse est plafonné.
 - **Robuste** : si un appel à l'API échoue, l'échange raté est annulé proprement et la conversation reste utilisable.
 - **Notes rangées par cours** : tu peux organiser `notes/` en sous-dossiers (`notes/INF1120/pointeurs.txt`, `notes/MAT1600/matrices.pdf`...). NoteBot les parcourt tous et cite chaque note avec son chemin. Les dossiers et fichiers cachés (qui commencent par un point) sont ignorés.
+- **Révision par cours** : `cours INF1120` limite NoteBot aux notes de ce cours. Les réponses, les quiz, les fiches, les cartes et `cherche` n'utilisent alors que ces notes, et le cours actif s'affiche devant `Toi :`. `cours` liste tes cours, et `cours tous` revient à toutes tes notes. Un quiz sans sujet lancé dans un cours est enregistré sous le nom du cours.
 - **Sécuritaire** : l'agent n'a accès qu'au dossier `notes/` et à ses sous-dossiers, en lecture seule. Les chemins comme `../` et les liens qui mènent hors du dossier sont refusés.
 - **Notes en PDF** : NoteBot lit aussi tes PDF (diapos, notes exportées). Il cite la page où il a trouvé l'information, par exemple `chapitre3.pdf:page 4`. Les PDF protégés par mot de passe, abîmés ou numérisés (images sans texte) sont signalés clairement au lieu de faire planter le bot.
 - Formats acceptés : `.txt`, `.md` et `.pdf`.
@@ -143,6 +144,7 @@ python script.py
 | `progres` | Affiche tes résultats de quiz par sujet et ce qu'il faut réviser en priorité |
 | `cartes <sujet>` | Révise un paquet de cartes mémoire (créé avec l'API la première fois, gratuit ensuite) |
 | `cartes` / `cartes refaire <sujet>` | Liste tes paquets / régénère un paquet |
+| `cours` / `cours <nom>` / `cours tous` | Liste tes cours / limite NoteBot à un cours / revient à toutes les notes |
 | `notes` | Liste tes notes, sans appel à l'API |
 | `cherche <mot>` | Recherche rapide du texte exact dans tes notes, sans appel à l'API |
 | `aide` | Liste toutes les commandes, regroupées par usage, en indiquant celles qui utilisent l'API |
@@ -184,7 +186,7 @@ notebot/
 python -m unittest -v
 ```
 
-Les 50 tests couvrent la lecture des notes (sous-dossiers et sécurité compris), la boucle d'agent, les quiz, la progression, la révision espacée, les fiches, l'export et les cartes mémoire. Ils remplacent l'API par un faux client : ils ne coûtent rien, ne demandent pas de clé et s'exécutent en moins d'une seconde. Sur GitHub, ils tournent automatiquement à chaque push avec Python 3.11, 3.12 et 3.13.
+Les 57 tests couvrent la lecture des notes (sous-dossiers, cours et sécurité compris), la boucle d'agent, les quiz, la progression, la révision espacée, les fiches, l'export et les cartes mémoire. Ils remplacent l'API par un faux client : ils ne coûtent rien, ne demandent pas de clé et s'exécutent en moins d'une seconde. Sur GitHub, ils tournent automatiquement à chaque push avec Python 3.11, 3.12 et 3.13.
 
 ## Publier tes changements
 

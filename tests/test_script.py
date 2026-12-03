@@ -46,10 +46,12 @@ class FauxClient:
     def __init__(self, *reponses):
         self.reponses = list(reponses)
         self.recus = []
+        self.systemes = []
         self.messages = objet(create=self._create)
 
     def _create(self, **arguments):
         self.recus.append(list(arguments["messages"]))
+        self.systemes.append(arguments.get("system"))
         if callable(self.reponses[0]):
             return self.reponses[0](arguments["messages"])
         return self.reponses.pop(0)
@@ -72,11 +74,13 @@ class AvecDossierTemporaire(unittest.TestCase):
         s.DOSSIER.mkdir()
         self._consommation = s.CONSOMMATION
         s.CONSOMMATION = s.Consommation()
+        s.COURS = None
 
     def tearDown(self):
         for nom, valeur in self._anciens.items():
             setattr(s, nom, valeur)
         s.CONSOMMATION = self._consommation
+        s.COURS = None
         self._tmp.cleanup()
 
     def note(self, nom, contenu):
@@ -199,6 +203,62 @@ class TestSousDossiers(AvecDossierTemporaire):
         texte = s.resume_notes()
         self.assertIn("4 notes", texte)
         self.assertIn("- INF1120/tp/enonce.md (", texte)
+
+
+class TestCours(AvecDossierTemporaire):
+    def setUp(self):
+        super().setUp()
+        self.note("intro.txt", "nullptr général")
+        self.note("INF1120/pointeurs.txt", "nullptr en C++")
+        self.note("INF1120/tp/enonce.md", "TP")
+        self.note("MAT1600/matrices.md", "matrices")
+        (s.DOSSIER / "Vide").mkdir()
+        (s.DOSSIER / ".cache").mkdir()
+
+    def test_liste_des_cours(self):
+        self.assertEqual(s.liste_cours(), [("INF1120", 2), ("MAT1600", 1)])
+        self.assertIn("Cours actif : aucun", s.resume_cours())
+
+    def test_choisir_un_cours_sans_tenir_compte_des_majuscules(self):
+        self.assertIn("Cours actif : INF1120 (2 notes)", s.changer_cours("inf1120"))
+        self.assertEqual(s.COURS, "INF1120")
+        self.assertEqual(s.lister_fichiers().splitlines(), ["INF1120/pointeurs.txt", "INF1120/tp/enonce.md"])
+        self.assertEqual(s.chercher("nullptr"), "INF1120/pointeurs.txt:1: nullptr en C++")
+        self.assertIn("INF1120 (2 notes)  ← actif", s.resume_cours())
+        self.assertEqual(s.liste_cours(), [("INF1120", 2), ("MAT1600", 1)])  # la liste reste complète
+
+    def test_sous_dossier_plus_profond(self):
+        s.changer_cours("inf1120/TP")
+        self.assertEqual(s.COURS, "INF1120/tp")
+        self.assertEqual(s.lister_fichiers(), "INF1120/tp/enonce.md")
+
+    def test_notes_hors_du_cours_refusees(self):
+        s.changer_cours("MAT1600")
+        message = s.lire_fichier("INF1120/pointeurs.txt")
+        self.assertIn("ne fait pas partie du cours actif « MAT1600 »", message)
+        self.assertIn("ne fait pas partie", s.lire_fichier("intro.txt"))
+        self.assertEqual(s.lire_fichier("matrices.md"), "matrices")  # nom seul, retrouvé dans le cours
+        self.assertIn("n'existe pas", s.lire_fichier("pointeurs.txt"))  # pas cherché hors du cours
+
+    def test_cours_inconnu_ou_interdit(self):
+        for nom in ("Chimie", "..", "../notes", ".cache", "INF1120/pointeurs.txt"):
+            self.assertIn("Je ne trouve pas", s.changer_cours(nom), nom)
+            self.assertIsNone(s.COURS)
+
+    def test_cours_vide_et_retour_a_tous(self):
+        self.assertIn("aucune note", s.changer_cours("vide"))
+        self.assertEqual(s.lister_fichiers(), "Aucune note disponible dans le cours « Vide ».")
+        self.assertIn("toutes tes notes", s.changer_cours("tous"))
+        self.assertIsNone(s.COURS)
+        self.assertEqual(len(s.lister_fichiers().splitlines()), 4)
+
+    def test_consigne_envoyee_a_claude(self):
+        self.assertEqual(s.systeme(), s.SYSTEME)
+        s.changer_cours("INF1120")
+        self.assertIn("le cours « INF1120 »", s.systeme())
+        client = FauxClient(reponse_api(bloc_texte("ok")))
+        s.repondre([{"role": "user", "content": "?"}], client)
+        self.assertIn("le cours « INF1120 »", client.systemes[0])
 
 
 # --------------------------------------------------------------------------
@@ -474,7 +534,7 @@ class TestCartes(AvecDossierTemporaire):
 class TestAide(unittest.TestCase):
     def test_toutes_les_commandes_sont_listees(self):
         aide = s.texte_aide()
-        for commande in ("quiz revoir", "cartes <sujet>", "fiche <sujet>", "cherche <mot>", "progres",
+        for commande in ("quiz revoir", "cartes <sujet>", "cours <nom>", "fiche <sujet>", "cherche <mot>", "progres",
                          "revoir", "conso", "export", "reset", "quitter"):
             self.assertIn(commande, aide)
 
