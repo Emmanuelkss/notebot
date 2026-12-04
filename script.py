@@ -4,6 +4,7 @@ import logging
 import os
 import re
 import threading
+import time
 import unicodedata
 from pathlib import Path
 
@@ -32,6 +33,8 @@ MAX_CARACTERES = 20000
 MAX_RESULTATS = 50
 EXTENSIONS = {".txt", ".md", ".pdf"}
 QUIZ_QUESTIONS = 5
+EXAMEN_QUESTIONS = 10
+EXAMEN_MINUTES = 20
 NB_CARTES = 10
 VERDICTS = {"correct": 1.0, "partiel": 0.5, "incorrect": 0.0}
 
@@ -460,6 +463,8 @@ def echanges(messages):
 
 def question_affichee(question):
     """Remplace les consignes internes du quiz par un texte lisible dans l'export."""
+    if question.startswith("Mode examen : "):
+        return "*Examen blanc : mes réponses à corriger*"
     if question.startswith("Mode quiz, question "):
         numero = re.match(r"Mode quiz, question (\d+ sur \d+)", question)
         return f"*Quiz : question {numero.group(1)}*" if numero else "*Quiz*"
@@ -599,6 +604,126 @@ def lancer_quiz(conversation, sujet="", nombre=QUIZ_QUESTIONS, demander=input, a
         afficher(f"\nNoteBot : {correction}")
     afficher("\n" + resume_score(verdicts))
     return verdicts
+
+
+# --------------------------------------------------------------------------
+# Examen blanc : questions de plus en plus difficiles, chronométrées, corrigées à la fin
+# --------------------------------------------------------------------------
+
+def niveau_examen(numero, total):
+    """Premier tiers facile, dernier tiers difficile, le reste normal."""
+    tiers = total / 3
+    if numero <= round(tiers):
+        return "facile"
+    if numero > total - round(tiers):
+        return "difficile"
+    return "normal"
+
+
+def lire_commande_examen(arguments):
+    """'examen', 'examen 30', 'examen AVL' ou 'examen 30 AVL' -> (minutes, sujet)."""
+    premier, _, reste = arguments.strip().partition(" ")
+    if premier.isdigit() and int(premier) > 0:
+        return int(premier), reste.strip()
+    return EXAMEN_MINUTES, arguments.strip()
+
+
+def demande_correction_examen(copie):
+    """`copie` : liste de (numéro, question, réponse, niveau)."""
+    lignes = ["Mode examen : voici mes réponses. Corrige chaque question en t'appuyant sur mes notes.", ""]
+    for numero, question, reponse, niveau in copie:
+        lignes += [f"Question {numero} (niveau {niveau}) : {question}", f"Ma réponse : {reponse}", ""]
+    lignes.append(
+        "Pour CHAQUE question, dans l'ordre, commence par une ligne EXACTEMENT de la forme "
+        "« Question N — Verdict : correct », « Question N — Verdict : partiel » ou "
+        "« Question N — Verdict : incorrect », puis donne la bonne réponse en une ou deux phrases en citant le fichier. "
+        "Sois indulgent pour les questions faciles et exigeant pour les difficiles. "
+        "Termine par deux ou trois phrases sur les notions à retravailler en priorité."
+    )
+    return "\n".join(lignes)
+
+
+def lire_verdicts_examen(texte, total):
+    """Retourne un verdict par question (None si la correction n'en donne pas)."""
+    verdicts = [None] * total
+    for numero, verdict in re.findall(
+            r"Question\s*(\d+)[^\n]*?Verdict\s*\**\s*:\s*\**\s*(correct|partiel|incorrect)", texte, re.IGNORECASE):
+        if 1 <= int(numero) <= total and verdicts[int(numero) - 1] is None:
+            verdicts[int(numero) - 1] = verdict.lower()
+    return verdicts
+
+
+def duree_lisible(secondes):
+    minutes, secondes = divmod(int(secondes), 60)
+    return f"{minutes} min {secondes:02d} s"
+
+
+def lancer_examen(conversation, sujet="", nombre=EXAMEN_QUESTIONS, minutes=EXAMEN_MINUTES,
+                  demander=None, afficher=print, horloge=time.monotonic):
+    """Pose `nombre` questions sans corriger, dans le temps donné, puis corrige tout à la fin.
+
+    Le temps est vérifié après chaque réponse : une fois écoulé, l'examen s'arrête et les
+    questions restantes comptent comme non répondues (incorrectes). 'stop' abandonne l'examen.
+    Retourne la liste des verdicts (vide si l'examen est abandonné avant la fin)."""
+    demander = demander or input
+    afficher(f"\nExamen blanc : {nombre} questions{f' sur « {sujet} »' if sujet else ''}, {minutes} min. "
+             "Les questions deviennent de plus en plus difficiles et la correction arrive à la fin. "
+             "Tape 'stop' pour abandonner.")
+    debut = horloge()
+    limite = debut + minutes * 60
+    copie = []
+    for numero in range(1, nombre + 1):
+        niveau = niveau_examen(numero, nombre)
+        question, _ = conversation.envoyer(demande_question(numero, nombre, sujet, niveau))
+        restant = max(0, limite - horloge())
+        afficher(f"\nQuestion {numero}/{nombre} ({niveau}, il reste {duree_lisible(restant)}) : {question}")
+        try:
+            reponse = demander("Ta réponse : ").strip()
+        except (EOFError, KeyboardInterrupt):
+            reponse = "stop"
+        if reponse.lower() in ("stop", "quitter", "q"):
+            afficher("\nExamen abandonné : rien n'est enregistré.")
+            return []
+        if horloge() > limite:
+            afficher("\nTemps écoulé ! Cette dernière réponse arrive trop tard et ne compte pas.")
+            break
+        copie.append((numero, question, reponse or "je ne sais pas", niveau))
+    duree = min(horloge(), limite) - debut
+
+    verdicts = [None] * nombre
+    if copie:
+        afficher("\nCorrection en cours...")
+        correction, _ = conversation.envoyer(demande_correction_examen(copie))
+        lus = lire_verdicts_examen(correction, nombre)
+        for numero, *_ in copie:
+            verdicts[numero - 1] = lus[numero - 1]
+        afficher(f"\nNoteBot : {correction}")
+    # Une question sans réponse (temps écoulé) compte comme incorrecte
+    repondues = {numero for numero, *_ in copie}
+    for numero in range(1, nombre + 1):
+        if numero not in repondues:
+            verdicts[numero - 1] = "incorrect"
+    afficher("\n" + bilan_examen(verdicts, duree, len(copie)))
+    return verdicts
+
+
+def bilan_examen(verdicts, duree, repondues):
+    total = len(verdicts)
+    points, notees = points_quiz(verdicts)
+    lignes = ["Bilan de l'examen blanc :"]
+    if notees:
+        lignes.append(f"- Note : {points:g}/{notees} ({round(100 * points / notees)} %)")
+    if notees < total:
+        lignes.append(f"- Questions sans verdict lisible (non comptées) : {total - notees}")
+    lignes.append(f"- Temps utilisé : {duree_lisible(duree)}")
+    if repondues < total:
+        lignes.append(f"- Questions sans réponse, temps écoulé (comptées incorrectes) : {total - repondues}")
+    for niveau, libelle in (("facile", "faciles"), ("normal", "de niveau normal"), ("difficile", "difficiles")):
+        du_niveau = [v for i, v in enumerate(verdicts, start=1) if niveau_examen(i, total) == niveau]
+        p, n = points_quiz(du_niveau)
+        if n:
+            lignes.append(f"- Questions {libelle} : {p:g}/{n}")
+    return "\n".join(lignes)
 
 
 # --------------------------------------------------------------------------
@@ -1049,6 +1174,7 @@ COMMANDES = [
         ("quiz [sujet]", f"{QUIZ_QUESTIONS} questions sur tes notes, corrigées une par une ('stop' pour arrêter)", True),
         ("quiz difficile [sujet]", "questions plus exigeantes (ou 'quiz facile' pour plus simple)", True),
         ("quiz revoir", "quiz sur le sujet le plus en retard dans ta révision", True),
+        ("examen [minutes] [sujet]", f"examen blanc : {EXAMEN_QUESTIONS} questions chronométrées, corrigées à la fin", True),
         ("fiche <sujet>", "génère une fiche de révision dans fiches/", True),
         ("cartes <sujet>", "révise un paquet de cartes mémoire (créé avec l'API la première fois)", False),
         ("cartes", "liste tes paquets ; 'cartes refaire <sujet>' en génère un nouveau", False),
@@ -1184,6 +1310,22 @@ def main():
                 print("\nErreur :", erreur)
             except OSError as erreur:
                 print("\nImpossible d'enregistrer la fiche :", erreur)
+            continue
+        if question.lower() == "examen" or question.lower().startswith("examen "):
+            minutes, sujet = lire_commande_examen(question[6:])
+            try:
+                verdicts = lancer_examen(conversation, sujet, minutes=minutes)
+            except anthropic.APIError as erreur:
+                print("\nErreur de l'API :", erreur)
+                continue
+            except TropDEtapes as erreur:
+                print("\nErreur :", erreur)
+                continue
+            try:
+                if verdicts and enregistrer_quiz(sujet or COURS or "", verdicts, niveau="examen"):
+                    print("Résultat enregistré. Tape 'progres' pour voir ton évolution.")
+            except OSError as erreur:
+                print("\nImpossible d'enregistrer le résultat de l'examen :", erreur)
             continue
         if question.lower() == "quiz" or question.lower().startswith("quiz "):
             niveau, sujet = lire_commande_quiz(question[4:])

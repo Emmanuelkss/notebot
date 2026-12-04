@@ -34,6 +34,7 @@ NoteBot : Question 1 : ...
 - **Mode quiz** : `quiz [sujet]` pose 5 questions tirées de tes notes, corrige chaque réponse (correct, partiel ou incorrect) et donne ton score à la fin.
 - **Niveaux de difficulté** : `quiz facile <sujet>` pose des questions de définition et corrige avec indulgence, et `quiz difficile <sujet>` demande d'expliquer, de comparer ou d'appliquer, avec une correction plus exigeante. Le niveau est enregistré avec le résultat dans `progres.json`.
 - **Cartes mémoire** : `cartes <sujet>` génère une fois un paquet de 10 cartes (question et réponse, avec le fichier source) à partir de tes notes et l'enregistre dans `cartes/`. Les révisions suivantes ne font aucun appel à l'API : tu vois la question, tu appuies sur Entrée pour la réponse et tu dis si tu la savais. Les cartes les plus souvent ratées reviennent en premier. `cartes` liste tes paquets, et `cartes refaire <sujet>` en génère un nouveau.
+- **Examen blanc** : `examen` pose 10 questions de plus en plus difficiles (3 faciles, 4 normales, 3 difficiles) en 20 minutes, sans correction pendant l'examen. Tout est corrigé à la fin en un seul appel, avec un bilan : note, temps utilisé et score par niveau. Les questions restées sans réponse quand le temps est écoulé comptent comme incorrectes. `examen 30 AVL` donne 30 minutes sur les AVL. Le résultat est enregistré dans ta progression.
 - **Suivi de progression** : chaque quiz est enregistré dans `progres.json`. La commande `progres` montre, pour chaque sujet, ton dernier score, ton meilleur score et ta tendance, avec les sujets les plus faibles en premier et ceux à réviser en priorité.
 - **Fiches de révision** : `fiche <sujet>` rédige une fiche en Markdown à partir de tes notes (l'essentiel, définitions, règles et formules, exemple, pièges, 3 questions pour te tester, sources) et l'enregistre dans `fiches/`.
 - **Révision espacée** : selon ton dernier score à chaque sujet, NoteBot calcule quand refaire un quiz (1 jour sous 60 %, 3 jours sous 80 %, 7 jours sous 100 %, 14 jours à 100 %). Le délai tient compte du niveau du dernier quiz : divisé par 2 en facile, multiplié par 1,5 en difficile (sous 60 %, c'est toujours le lendemain). La commande `revoir` liste les sujets à revoir aujourd'hui, les plus en retard en premier, `quiz revoir` lance directement un quiz sur le premier, et NoteBot te les rappelle à son démarrage.
@@ -139,6 +140,7 @@ python script.py
 | *(ta question)* | NoteBot consulte tes notes et répond |
 | `quiz` ou `quiz <sujet>` | Quiz de 5 questions corrigées, avec score (`stop` pour arrêter) |
 | `quiz facile <sujet>` / `quiz difficile <sujet>` | Même quiz, en plus simple ou en plus exigeant |
+| `examen [minutes] [sujet]` | Examen blanc chronométré de 10 questions, corrigé à la fin (`stop` pour abandonner) |
 | `quiz revoir` | Quiz sur le sujet le plus en retard dans ta révision espacée (marche aussi avec un niveau : `quiz difficile revoir`) |
 | `fiche <sujet>` | Crée une fiche de révision dans `fiches/<sujet>.md` (une fiche existante n'est jamais écrasée : `<sujet>-2.md`, etc.) |
 | `progres` | Affiche tes résultats de quiz par sujet et ce qu'il faut réviser en priorité |
@@ -186,7 +188,7 @@ notebot/
 python -m unittest -v
 ```
 
-Les 57 tests couvrent la lecture des notes (sous-dossiers, cours et sécurité compris), la boucle d'agent, les quiz, la progression, la révision espacée, les fiches, l'export et les cartes mémoire. Ils remplacent l'API par un faux client : ils ne coûtent rien, ne demandent pas de clé et s'exécutent en moins d'une seconde. Sur GitHub, ils tournent automatiquement à chaque push avec Python 3.11, 3.12 et 3.13.
+Les 64 tests couvrent la lecture des notes (sous-dossiers, cours et sécurité compris), la boucle d'agent, les quiz, l'examen blanc (avec une horloge factice), la progression, la révision espacée, les fiches, l'export et les cartes mémoire. Ils remplacent l'API par un faux client : ils ne coûtent rien, ne demandent pas de clé et s'exécutent en moins d'une seconde. Sur GitHub, ils tournent automatiquement à chaque push avec Python 3.11, 3.12 et 3.13.
 
 ## Publier tes changements
 

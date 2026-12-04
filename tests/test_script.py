@@ -386,6 +386,98 @@ class TestQuiz(AvecDossierTemporaire):
         self.assertTrue(envoyes[3].startswith("Ma réponse : je ne sais pas"))  # réponse vide
 
 
+class FausseHorloge:
+    """Horloge que les tests avancent à la main, à la place de time.monotonic."""
+
+    def __init__(self):
+        self.maintenant = 1000.0
+
+    def __call__(self):
+        return self.maintenant
+
+
+class TestExamen(AvecDossierTemporaire):
+    CORRECTION = ("Question 1 — Verdict : correct\nBien.\n"
+                  "**Question 2 — Verdict : partiel**\nIncomplet.\n"
+                  "Question 3 - verdict: Incorrect\nNon.\n"
+                  "À retravailler : les rotations.")
+
+    def client(self):
+        def reponses(messages):
+            dernier = messages[-1]["content"]
+            if dernier.startswith("Mode examen"):
+                return reponse_api(bloc_texte(self.CORRECTION))
+            return reponse_api(bloc_texte(f"Question n°{len(messages)} ?"))
+        return FauxClient(reponses)
+
+    def test_progression_des_niveaux(self):
+        self.assertEqual([s.niveau_examen(i, 10) for i in range(1, 11)],
+                         ["facile"] * 3 + ["normal"] * 4 + ["difficile"] * 3)
+        self.assertEqual([s.niveau_examen(i, 3) for i in range(1, 4)], ["facile", "normal", "difficile"])
+
+    def test_lire_commande_examen(self):
+        self.assertEqual(s.lire_commande_examen(""), (s.EXAMEN_MINUTES, ""))
+        self.assertEqual(s.lire_commande_examen(" 30 "), (30, ""))
+        self.assertEqual(s.lire_commande_examen("45 les AVL"), (45, "les AVL"))
+        self.assertEqual(s.lire_commande_examen("AVL"), (s.EXAMEN_MINUTES, "AVL"))
+        self.assertEqual(s.lire_commande_examen("0 AVL"), (s.EXAMEN_MINUTES, "0 AVL"))
+
+    def test_lire_verdicts_examen(self):
+        self.assertEqual(s.lire_verdicts_examen(self.CORRECTION, 4), ["correct", "partiel", "incorrect", None])
+        self.assertEqual(s.lire_verdicts_examen("Question 9 — Verdict : correct", 2), [None, None])
+
+    def test_examen_complet_corrige_en_une_seule_fois(self):
+        client = self.client()
+        horloge = FausseHorloge()
+        saisies = iter(["réponse 1", "", "réponse 3"])
+
+        def demander(_):
+            horloge.maintenant += 60
+            return next(saisies)
+        affiche = []
+        verdicts = s.lancer_examen(s.Conversation(client), "AVL", nombre=3, minutes=10, demander=demander,
+                                   afficher=lambda *a: affiche.append(" ".join(map(str, a))), horloge=horloge)
+        self.assertEqual(verdicts, ["correct", "partiel", "incorrect"])
+        self.assertEqual(len(client.recus), 4)  # 3 questions + 1 seule correction
+        copie = client.recus[-1][-1]["content"]
+        self.assertIn("Question 1 (niveau facile)", copie)
+        self.assertIn("Question 3 (niveau difficile)", copie)
+        self.assertIn("Ma réponse : je ne sais pas", copie)  # réponse vide
+        bilan = affiche[-1]
+        self.assertIn("Note : 1.5/3 (50 %)", bilan)
+        self.assertIn("Temps utilisé : 3 min 00 s", bilan)
+        self.assertIn("Questions difficiles : 0/1", bilan)
+        self.assertTrue(any("il reste 10 min 00 s" in ligne for ligne in affiche))
+
+    def test_temps_ecoule(self):
+        client = self.client()
+        horloge = FausseHorloge()
+        pas = iter([60, 120, 60])  # la 2e réponse arrive après 3 minutes au total, pour 2 minutes accordées
+
+        def demander(_):
+            horloge.maintenant += next(pas)
+            return "ma réponse"
+        affiche = []
+        verdicts = s.lancer_examen(s.Conversation(client), nombre=3, minutes=2, demander=demander,
+                                   afficher=lambda *a: affiche.append(" ".join(map(str, a))), horloge=horloge)
+        self.assertEqual(verdicts, ["correct", "incorrect", "incorrect"])
+        self.assertNotIn("Question 2 (", client.recus[-1][-1]["content"])
+        self.assertTrue(any("Temps écoulé" in ligne for ligne in affiche))
+        self.assertIn("Temps utilisé : 2 min 00 s", affiche[-1])
+        self.assertIn("temps écoulé (comptées incorrectes) : 2", affiche[-1])
+
+    def test_abandon(self):
+        client = self.client()
+        verdicts = s.lancer_examen(s.Conversation(client), nombre=3, demander=lambda _: "stop",
+                                   afficher=lambda *a: None, horloge=FausseHorloge())
+        self.assertEqual(verdicts, [])
+        self.assertEqual(len(client.recus), 1)  # aucune correction demandée
+
+    def test_export_lisible(self):
+        self.assertEqual(s.question_affichee(s.demande_correction_examen([(1, "Q ?", "R", "facile")])),
+                         "*Examen blanc : mes réponses à corriger*")
+
+
 # --------------------------------------------------------------------------
 # Progression et révision espacée
 # --------------------------------------------------------------------------
@@ -534,7 +626,7 @@ class TestCartes(AvecDossierTemporaire):
 class TestAide(unittest.TestCase):
     def test_toutes_les_commandes_sont_listees(self):
         aide = s.texte_aide()
-        for commande in ("quiz revoir", "cartes <sujet>", "cours <nom>", "fiche <sujet>", "cherche <mot>", "progres",
+        for commande in ("quiz revoir", "examen [minutes] [sujet]", "cartes <sujet>", "cours <nom>", "fiche <sujet>", "cherche <mot>", "progres",
                          "revoir", "conso", "export", "reset", "quitter"):
             self.assertIn(commande, aide)
 
