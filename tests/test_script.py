@@ -60,7 +60,7 @@ class FauxClient:
 class AvecDossierTemporaire(unittest.TestCase):
     """Fait pointer tous les dossiers et fichiers de NoteBot vers un dossier temporaire."""
 
-    CHEMINS = ("DOSSIER", "FICHES", "CONVERSATIONS", "CARTES", "PROGRES")
+    CHEMINS = ("DOSSIER", "FICHES", "CONVERSATIONS", "CARTES", "PROGRES", "ERREURS")
 
     def setUp(self):
         self._tmp = tempfile.TemporaryDirectory()
@@ -71,6 +71,7 @@ class AvecDossierTemporaire(unittest.TestCase):
         s.CONVERSATIONS = self.racine / "conversations"
         s.CARTES = self.racine / "cartes"
         s.PROGRES = self.racine / "progres.json"
+        s.ERREURS = self.racine / "erreurs.json"
         s.DOSSIER.mkdir()
         self._consommation = s.CONSOMMATION
         s.CONSOMMATION = s.Consommation()
@@ -384,6 +385,9 @@ class TestQuiz(AvecDossierTemporaire):
         self.assertTrue(any("niveau difficile" in ligne for ligne in affiche))
         envoyes = [m["content"] for m in conversation.messages if m["role"] == "user"]
         self.assertTrue(envoyes[3].startswith("Ma réponse : je ne sais pas"))  # réponse vide
+        carnet = s.charger_carnet()["cartes"]  # les deux réponses partielles sont notées une seule fois
+        self.assertEqual([(c["question"], c["reponse"], c["sujet"], c["ratee"]) for c in carnet],
+                         [("Pourquoi rééquilibrer un AVL ?", "Presque.", "AVL", 2)])
 
 
 class FausseHorloge:
@@ -443,6 +447,8 @@ class TestExamen(AvecDossierTemporaire):
         self.assertIn("Question 1 (niveau facile)", copie)
         self.assertIn("Question 3 (niveau difficile)", copie)
         self.assertIn("Ma réponse : je ne sais pas", copie)  # réponse vide
+        carnet = s.charger_carnet()["cartes"]
+        self.assertEqual([c["reponse"] for c in carnet], ["Incomplet.", "Non.\nÀ retravailler : les rotations."])
         bilan = affiche[-1]
         self.assertIn("Note : 1.5/3 (50 %)", bilan)
         self.assertIn("Temps utilisé : 3 min 00 s", bilan)
@@ -476,6 +482,58 @@ class TestExamen(AvecDossierTemporaire):
     def test_export_lisible(self):
         self.assertEqual(s.question_affichee(s.demande_correction_examen([(1, "Q ?", "R", "facile")])),
                          "*Examen blanc : mes réponses à corriger*")
+
+
+class TestCarnetErreurs(AvecDossierTemporaire):
+    def test_sans_verdict(self):
+        self.assertEqual(s.sans_verdict("Verdict : incorrect\nC'est nullptr."), "C'est nullptr.")
+        self.assertEqual(s.sans_verdict("**Question 2 — Verdict : partiel**\nIncomplet."), "Incomplet.")
+        self.assertEqual(s.sans_verdict("Pas de verdict ici."), "Pas de verdict ici.")
+
+    def test_sections_examen(self):
+        texte = "Intro\nQuestion 1 — Verdict : correct\nA\n**Question 2 — Verdict : partiel**\nB\nC"
+        self.assertEqual(s.sections_examen(texte), {1: "Question 1 — Verdict : correct\nA",
+                                                    2: "**Question 2 — Verdict : partiel**\nB\nC"})
+
+    def test_noter_sans_doublon(self):
+        date = dt.datetime(2026, 12, 5, 21)
+        self.assertTrue(s.noter_erreur("Que vaut p après delete ?", "Verdict : incorrect\nIndéfini.", "", date=date))
+        self.assertTrue(s.noter_erreur("que vaut p après delete ?", "Verdict : partiel\nÀ mettre à nullptr.", "C++"))
+        self.assertFalse(s.noter_erreur("Q ?", "Verdict : incorrect"))  # correction vide
+        cartes = s.charger_carnet()["cartes"]
+        self.assertEqual(len(cartes), 1)
+        self.assertEqual((cartes[0]["reponse"], cartes[0]["ratee"], cartes[0]["sujet"], cartes[0]["date"]),
+                         ("À mettre à nullptr.", 2, s.SUJET_GENERAL, "2026-12-05T21:00"))
+
+    def test_resume(self):
+        self.assertIn("vide", s.resume_carnet(s.charger_carnet()))
+        s.noter_erreur("Q1 ?", "Verdict : incorrect\nR1", "AVL")
+        s.noter_erreur("Q2 ?", "Verdict : incorrect\nR2", "AVL")
+        s.noter_erreur("Q3 ?", "Verdict : incorrect\nR3", "Tri")
+        texte = s.resume_carnet(s.charger_carnet())
+        self.assertIn("3 questions à retravailler", texte)
+        self.assertLess(texte.index("- AVL : 2"), texte.index("- Tri : 1"))
+
+    def test_erreur_retiree_apres_deux_reussites_d_affilee(self):
+        s.noter_erreur("Q1 ?", "Verdict : incorrect\nR1")
+        s.noter_erreur("Q2 ?", "Verdict : incorrect\nR2")
+        silence = lambda *a: None
+        # 1re révision : Q1 sue, Q2 ratée
+        saisies = iter(["", "o", "", "n"])
+        self.assertEqual(s.reviser_carnet(demander=lambda _: next(saisies), afficher=silence), 0)
+        # 2e révision : Q2 sue (1 fois), Q1 sue (2e fois d'affilée) -> Q1 retirée
+        saisies = iter(["", "o", "", "o"])
+        self.assertEqual(s.reviser_carnet(demander=lambda _: next(saisies), afficher=silence), 1)
+        cartes = s.charger_carnet()["cartes"]
+        self.assertEqual([(c["question"], c["serie"]) for c in cartes], [("Q2 ?", 1)])
+        # une nouvelle erreur sur Q2 remet sa série à zéro
+        s.noter_erreur("Q2 ?", "Verdict : incorrect\nR2 bis")
+        self.assertEqual(s.charger_carnet()["cartes"][0]["serie"], 0)
+
+    def test_carnet_vide(self):
+        affiche = []
+        self.assertEqual(s.reviser_carnet(demander=lambda _: "", afficher=affiche.append), 0)
+        self.assertIn("vide", affiche[0])
 
 
 # --------------------------------------------------------------------------
@@ -626,7 +684,7 @@ class TestCartes(AvecDossierTemporaire):
 class TestAide(unittest.TestCase):
     def test_toutes_les_commandes_sont_listees(self):
         aide = s.texte_aide()
-        for commande in ("quiz revoir", "examen [minutes] [sujet]", "cartes <sujet>", "cours <nom>", "fiche <sujet>", "cherche <mot>", "progres",
+        for commande in ("quiz revoir", "examen [minutes] [sujet]", "erreurs", "cartes <sujet>", "cours <nom>", "fiche <sujet>", "cherche <mot>", "progres",
                          "revoir", "conso", "export", "reset", "quitter"):
             self.assertIn(commande, aide)
 

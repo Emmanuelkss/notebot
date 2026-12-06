@@ -24,6 +24,7 @@ DOSSIER = Path(os.environ.get("NOTEBOT_NOTES", Path(__file__).parent / "notes"))
 FICHES = Path(os.environ.get("NOTEBOT_FICHES", Path(__file__).parent / "fiches")).resolve()
 CONVERSATIONS = Path(os.environ.get("NOTEBOT_CONVERSATIONS", Path(__file__).parent / "conversations")).resolve()
 CARTES = Path(os.environ.get("NOTEBOT_CARTES", Path(__file__).parent / "cartes")).resolve()
+ERREURS = Path(os.environ.get("NOTEBOT_ERREURS", Path(__file__).parent / "erreurs.json")).resolve()
 PROGRES = Path(os.environ.get("NOTEBOT_PROGRES", Path(__file__).parent / "progres.json")).resolve()
 MAX_TOURS = 10
 MAX_TOKENS = 2048
@@ -601,6 +602,8 @@ def lancer_quiz(conversation, sujet="", nombre=QUIZ_QUESTIONS, demander=input, a
         correction, _ = conversation.envoyer(demande_correction(reponse, niveau))
         verdict = lire_verdict(correction)
         verdicts.append(verdict)
+        if verdict in ("partiel", "incorrect"):
+            noter_erreur(question, correction, sujet or COURS or "")
         afficher(f"\nNoteBot : {correction}")
     afficher("\n" + resume_score(verdicts))
     return verdicts
@@ -653,6 +656,16 @@ def lire_verdicts_examen(texte, total):
     return verdicts
 
 
+def sections_examen(texte):
+    """Découpe la correction d'un examen en {numéro de question: texte de sa correction}."""
+    reperes = list(re.finditer(r"^[*\s]*Question\s*(\d+)[^\n]*?Verdict[^\n]*$", texte, re.IGNORECASE | re.MULTILINE))
+    parties = {}
+    for i, repere in enumerate(reperes):
+        fin = reperes[i + 1].start() if i + 1 < len(reperes) else len(texte)
+        parties.setdefault(int(repere.group(1)), texte[repere.start():fin].strip())
+    return parties
+
+
 def duree_lisible(secondes):
     minutes, secondes = divmod(int(secondes), 60)
     return f"{minutes} min {secondes:02d} s"
@@ -695,8 +708,11 @@ def lancer_examen(conversation, sujet="", nombre=EXAMEN_QUESTIONS, minutes=EXAME
         afficher("\nCorrection en cours...")
         correction, _ = conversation.envoyer(demande_correction_examen(copie))
         lus = lire_verdicts_examen(correction, nombre)
-        for numero, *_ in copie:
+        parties = sections_examen(correction)
+        for numero, question, *_ in copie:
             verdicts[numero - 1] = lus[numero - 1]
+            if lus[numero - 1] in ("partiel", "incorrect") and numero in parties:
+                noter_erreur(question, parties[numero], sujet or COURS or "")
         afficher(f"\nNoteBot : {correction}")
     # Une question sans réponse (temps écoulé) compte comme incorrecte
     repondues = {numero for numero, *_ in copie}
@@ -1037,7 +1053,8 @@ def reviser_paquet(paquet, demander=None, afficher=print):
     Retourne (cartes sues, cartes vues)."""
     demander = demander or input
     cartes = ordre_revision(paquet["cartes"])
-    afficher(f"\n{len(cartes)} cartes sur « {paquet['sujet']} ». Les plus souvent ratées passent en premier. "
+    afficher(f"\n{len(cartes)} carte{'s' if len(cartes) > 1 else ''} sur « {paquet['sujet']} ». "
+             "Les plus souvent ratées passent en premier. "
              "Tape 'stop' pour arrêter.")
     sues = vues = 0
     for numero, carte in enumerate(cartes, start=1):
@@ -1058,15 +1075,17 @@ def reviser_paquet(paquet, demander=None, afficher=print):
         if reponse == "o":
             sues += 1
             carte["sue"] += 1
+            carte["serie"] = carte.get("serie", 0) + 1  # réussites d'affilée
         else:
             carte["ratee"] += 1
+            carte["serie"] = 0
     if vues:
         a_retravailler = vues - sues
         bilan = ("Tout est su, bravo !" if not a_retravailler else
                  f"{a_retravailler} cartes à retravailler : elles reviendront en premier la prochaine fois."
                  if a_retravailler > 1 else
                  "1 carte à retravailler : elle reviendra en premier la prochaine fois.")
-        afficher(f"\nRévision terminée : {sues}/{vues} cartes sues. {bilan}")
+        afficher(f"\nRévision terminée : {sues}/{vues} carte{'s' if vues > 1 else ''} sue{'s' if vues > 1 else ''}. {bilan}")
     else:
         afficher("\nRévision arrêtée avant la première carte.")
     return sues, vues
@@ -1091,6 +1110,88 @@ def resume_paquets(dossier=None):
         lignes.append(f"- {paquet['sujet']} ({', '.join(details)})")
     lignes += ["", "Tape 'cartes <sujet>' pour réviser un paquet, ou 'cartes refaire <sujet>' pour le régénérer."]
     return "\n".join(lignes)
+
+
+# --------------------------------------------------------------------------
+# Carnet d'erreurs : les questions ratées en quiz ou en examen, à revoir sans l'API
+# --------------------------------------------------------------------------
+
+REUSSITES_POUR_RETIRER = 2
+
+
+def sans_verdict(correction):
+    """Retire la ligne « Verdict : ... » (ou « Question N — Verdict : ... ») d'une correction."""
+    lignes = correction.strip().splitlines()
+    if lignes and re.search(r"verdict\s*\**\s*:", lignes[0], re.IGNORECASE):
+        lignes = lignes[1:]
+    return "\n".join(lignes).strip()
+
+
+def charger_carnet(fichier=None):
+    """Le carnet est un paquet de cartes comme les autres, enregistré dans erreurs.json."""
+    paquet = charger_paquet(fichier or ERREURS)
+    return paquet or {"sujet": "Carnet d'erreurs", "cartes": []}
+
+
+def noter_erreur(question, correction, sujet="", fichier=None, date=None):
+    """Ajoute une question ratée au carnet. Si elle y est déjà, sa correction est mise à jour
+    et ses réussites d'affilée repartent de zéro. Une erreur d'écriture n'arrête pas le quiz."""
+    reponse = sans_verdict(correction)
+    if not question.strip() or not reponse:
+        return False
+    fichier = fichier or ERREURS
+    carnet = charger_carnet(fichier)
+    for carte in carnet["cartes"]:
+        if carte["question"].strip().lower() == question.strip().lower():
+            carte.update(reponse=reponse, serie=0)
+            carte["ratee"] += 1
+            break
+    else:
+        carnet["cartes"].append({
+            "question": question.strip(), "reponse": reponse, "sujet": sujet.strip() or SUJET_GENERAL,
+            "date": (date or dt.datetime.now()).isoformat(timespec="minutes"),
+            "sue": 0, "ratee": 1, "serie": 0,
+        })
+    try:
+        sauver_paquet(carnet, fichier)
+    except OSError:
+        return False
+    return True
+
+
+def resume_carnet(carnet):
+    cartes = carnet["cartes"]
+    if not cartes:
+        return ("Ton carnet d'erreurs est vide. Les questions ratées en quiz ou en examen blanc "
+                "y sont notées automatiquement.")
+    par_sujet = {}
+    for carte in cartes:
+        par_sujet[carte.get("sujet", SUJET_GENERAL)] = par_sujet.get(carte.get("sujet", SUJET_GENERAL), 0) + 1
+    lignes = [f"Ton carnet d'erreurs : {len(cartes)} question{'s' if len(cartes) > 1 else ''} à retravailler", ""]
+    for sujet, nombre in sorted(par_sujet.items(), key=lambda x: (-x[1], x[0].lower())):
+        lignes.append(f"- {sujet} : {nombre}")
+    lignes += ["", f"Tape 'erreurs revoir' pour les réviser (gratuit). Une erreur sort du carnet quand tu la "
+                   f"sais {REUSSITES_POUR_RETIRER} fois de suite."]
+    return "\n".join(lignes)
+
+
+def reviser_carnet(fichier=None, demander=None, afficher=print):
+    """Révise le carnet comme un paquet de cartes, puis retire les erreurs maîtrisées.
+    Retourne le nombre d'erreurs retirées."""
+    fichier = fichier or ERREURS
+    carnet = charger_carnet(fichier)
+    if not carnet["cartes"]:
+        afficher("\n" + resume_carnet(carnet))
+        return 0
+    reviser_paquet(carnet, demander=demander, afficher=afficher)
+    avant = len(carnet["cartes"])
+    carnet["cartes"] = [c for c in carnet["cartes"] if c.get("serie", 0) < REUSSITES_POUR_RETIRER]
+    retirees = avant - len(carnet["cartes"])
+    sauver_paquet(carnet, fichier)
+    if retirees:
+        afficher(f"{retirees} erreur{'s' if retirees > 1 else ''} maîtrisée{'s' if retirees > 1 else ''} "
+                 f"et retirée{'s' if retirees > 1 else ''} du carnet. Il en reste {len(carnet['cartes'])}.")
+    return retirees
 
 
 # --------------------------------------------------------------------------
@@ -1185,6 +1286,7 @@ COMMANDES = [
     ]),
     ("Suivre tes progrès", [
         ("progres", "tes scores de quiz par sujet, les plus faibles en premier", False),
+        ("erreurs", "ton carnet des questions ratées ; 'erreurs revoir' pour les réviser", False),
         ("revoir", "les sujets à réviser aujourd'hui (révision espacée)", False),
     ]),
     ("Gérer la séance", [
@@ -1229,6 +1331,15 @@ def main():
             break
         if question.lower() in ("quitter", "exit", "q"):
             break
+        if question.lower() == "erreurs":
+            print("\n" + resume_carnet(charger_carnet()))
+            continue
+        if question.lower() == "erreurs revoir":
+            try:
+                reviser_carnet()
+            except OSError as erreur:
+                print("\nImpossible d'enregistrer ta révision :", erreur)
+            continue
         if question.lower() == "cours":
             print("\n" + resume_cours())
             continue
