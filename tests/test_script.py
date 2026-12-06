@@ -60,7 +60,7 @@ class FauxClient:
 class AvecDossierTemporaire(unittest.TestCase):
     """Fait pointer tous les dossiers et fichiers de NoteBot vers un dossier temporaire."""
 
-    CHEMINS = ("DOSSIER", "FICHES", "CONVERSATIONS", "CARTES", "PROGRES", "ERREURS")
+    CHEMINS = ("DOSSIER", "FICHES", "CONVERSATIONS", "CARTES", "PROGRES", "ERREURS", "ACTIVITE")
 
     def setUp(self):
         self._tmp = tempfile.TemporaryDirectory()
@@ -72,6 +72,7 @@ class AvecDossierTemporaire(unittest.TestCase):
         s.CARTES = self.racine / "cartes"
         s.PROGRES = self.racine / "progres.json"
         s.ERREURS = self.racine / "erreurs.json"
+        s.ACTIVITE = self.racine / "activite.json"
         s.DOSSIER.mkdir()
         self._consommation = s.CONSOMMATION
         s.CONSOMMATION = s.Consommation()
@@ -530,10 +531,76 @@ class TestCarnetErreurs(AvecDossierTemporaire):
         s.noter_erreur("Q2 ?", "Verdict : incorrect\nR2 bis")
         self.assertEqual(s.charger_carnet()["cartes"][0]["serie"], 0)
 
+    def test_revision_du_carnet_comptee_dans_le_bilan(self):
+        s.noter_erreur("Q1 ?", "Verdict : incorrect\nR1")
+        saisies = iter(["", "o"])
+        s.reviser_carnet(demander=lambda _: next(saisies), afficher=lambda *a: None)
+        self.assertEqual(s.charger_activite()[dt.date.today().isoformat()], {"erreurs": 1})
+
     def test_carnet_vide(self):
         affiche = []
         self.assertEqual(s.reviser_carnet(demander=lambda _: "", afficher=affiche.append), 0)
         self.assertIn("vide", affiche[0])
+
+
+class TestBilan(AvecDossierTemporaire):
+    AUJOURDHUI = dt.date(2026, 12, 6)  # un dimanche
+
+    def jour(self, decalage):
+        return self.AUJOURDHUI - dt.timedelta(days=decalage)
+
+    def test_noter_et_charger(self):
+        self.assertTrue(s.noter_activite("quiz", date=self.jour(0)))
+        self.assertTrue(s.noter_activite("cartes", 12, date=self.jour(0)))
+        self.assertTrue(s.noter_activite("quiz", date=self.jour(0)))
+        self.assertFalse(s.noter_activite("inconnu"))
+        self.assertFalse(s.noter_activite("cartes", 0))
+        self.assertEqual(s.charger_activite(), {"2026-12-06": {"cartes": 12, "quiz": 2}})
+
+    def test_journal_abime(self):
+        s.ACTIVITE.write_text("pas du json")
+        self.assertEqual(s.charger_activite(), {})
+        s.ACTIVITE.write_text(json.dumps({"hier": {"quiz": 1}, "2026-12-01": {"quiz": "2", "inconnu": 3, "cartes": 4}}))
+        self.assertEqual(s.charger_activite(), {"2026-12-01": {"cartes": 4}})
+
+    def test_series(self):
+        journal = {self.jour(d).isoformat(): {"quiz": 1} for d in (0, 1, 2, 5, 6, 7, 8)}
+        self.assertEqual(s.series(journal, self.AUJOURDHUI), (3, 4))
+        # pas encore révisé aujourd'hui, mais hier oui : la série tient toujours
+        del journal[self.jour(0).isoformat()]
+        self.assertEqual(s.series(journal, self.AUJOURDHUI), (2, 4))
+        # rien hier ni aujourd'hui : série perdue
+        self.assertEqual(s.series(journal, self.AUJOURDHUI + dt.timedelta(days=1)), (0, 4))
+        self.assertEqual(s.series({}, self.AUJOURDHUI), (0, 0))
+
+    def test_pluriel(self):
+        self.assertEqual(s.pluriel(1, "carte révisée"), "1 carte révisée")
+        self.assertEqual(s.pluriel(3, "carte révisée"), "3 cartes révisées")
+        self.assertEqual(s.pluriel(2, "quiz"), "2 quiz")
+        self.assertEqual(s.pluriel(2, "examen blanc"), "2 examens blancs")
+
+    def test_texte_bilan(self):
+        for decalage in (1, 2, 3):
+            s.noter_activite("quiz", date=self.jour(decalage))
+        s.noter_activite("cartes", 10, date=self.jour(2))
+        s.noter_activite("questions", date=self.jour(9))  # hors de la semaine
+        s.enregistrer_quiz("AVL", ["correct", "incorrect"], date=dt.datetime(2026, 12, 4, 10))
+        s.enregistrer_quiz("Tri", ["correct", "correct"], date=dt.datetime(2026, 11, 1, 10))  # hors de la semaine
+        s.noter_erreur("Q ?", "Verdict : incorrect\nR")
+        texte = s.texte_bilan(s.charger_activite(), s.charger_progres(), s.charger_carnet(), self.AUJOURDHUI)
+        self.assertIn("Série en cours : 3 jours de révision d'affilée (meilleure : 3).", texte)
+        self.assertIn("pas encore révisé aujourd'hui", texte)
+        self.assertIn("  L M M J V S D\n  · · · ■ ■ ■ ·", texte)
+        self.assertIn("- 3 quiz\n- 10 cartes révisées\n- Score moyen aux quiz et examens : 50 %", texte)
+        self.assertNotIn("question posée", texte)
+        self.assertIn("2 sujets à revoir aujourd'hui", texte)  # AVL (50 %, il y a 2 jours) et Tri
+        self.assertIn("1 erreur dans ton carnet", texte)
+
+    def test_bilan_vide(self):
+        texte = s.texte_bilan({}, [], {"cartes": []}, self.AUJOURDHUI)
+        self.assertTrue(texte.startswith("Pas de série en cours. Révise aujourd'hui"))
+        self.assertNotIn("Cette semaine", texte)
+        self.assertNotIn("À faire", texte)
 
 
 # --------------------------------------------------------------------------
@@ -684,7 +751,7 @@ class TestCartes(AvecDossierTemporaire):
 class TestAide(unittest.TestCase):
     def test_toutes_les_commandes_sont_listees(self):
         aide = s.texte_aide()
-        for commande in ("quiz revoir", "examen [minutes] [sujet]", "erreurs", "cartes <sujet>", "cours <nom>", "fiche <sujet>", "cherche <mot>", "progres",
+        for commande in ("quiz revoir", "examen [minutes] [sujet]", "erreurs", "bilan", "cartes <sujet>", "cours <nom>", "fiche <sujet>", "cherche <mot>", "progres",
                          "revoir", "conso", "export", "reset", "quitter"):
             self.assertIn(commande, aide)
 

@@ -36,6 +36,7 @@ NoteBot : Question 1 : ...
 - **Cartes mémoire** : `cartes <sujet>` génère une fois un paquet de 10 cartes (question et réponse, avec le fichier source) à partir de tes notes et l'enregistre dans `cartes/`. Les révisions suivantes ne font aucun appel à l'API : tu vois la question, tu appuies sur Entrée pour la réponse et tu dis si tu la savais. Les cartes les plus souvent ratées reviennent en premier. `cartes` liste tes paquets, et `cartes refaire <sujet>` en génère un nouveau.
 - **Examen blanc** : `examen` pose 10 questions de plus en plus difficiles (3 faciles, 4 normales, 3 difficiles) en 20 minutes, sans correction pendant l'examen. Tout est corrigé à la fin en un seul appel, avec un bilan : note, temps utilisé et score par niveau. Les questions restées sans réponse quand le temps est écoulé comptent comme incorrectes. `examen 30 AVL` donne 30 minutes sur les AVL. Le résultat est enregistré dans ta progression.
 - **Carnet d'erreurs** : chaque question ratée (ou à moitié réussie) en quiz ou en examen blanc est notée dans `erreurs.json` avec sa correction. `erreurs` montre le carnet par sujet, et `erreurs revoir` te repose ces questions comme des cartes mémoire, sans appel à l'API. Une erreur sort du carnet quand tu la sais 2 fois de suite.
+- **Bilan et série de jours** : NoteBot note chaque jour où tu révises (questions, quiz, examens, cartes, carnet d'erreurs) dans `activite.json`. `bilan` affiche ta série de jours d'affilée et ta meilleure série, les 7 derniers jours en un coup d'œil, ce que tu as fait cette semaine avec ton score moyen, et ce qui reste à faire. La série en cours est aussi rappelée au démarrage.
 - **Suivi de progression** : chaque quiz est enregistré dans `progres.json`. La commande `progres` montre, pour chaque sujet, ton dernier score, ton meilleur score et ta tendance, avec les sujets les plus faibles en premier et ceux à réviser en priorité.
 - **Fiches de révision** : `fiche <sujet>` rédige une fiche en Markdown à partir de tes notes (l'essentiel, définitions, règles et formules, exemple, pièges, 3 questions pour te tester, sources) et l'enregistre dans `fiches/`.
 - **Révision espacée** : selon ton dernier score à chaque sujet, NoteBot calcule quand refaire un quiz (1 jour sous 60 %, 3 jours sous 80 %, 7 jours sous 100 %, 14 jours à 100 %). Le délai tient compte du niveau du dernier quiz : divisé par 2 en facile, multiplié par 1,5 en difficile (sous 60 %, c'est toujours le lendemain). La commande `revoir` liste les sujets à revoir aujourd'hui, les plus en retard en premier, `quiz revoir` lance directement un quiz sur le premier, et NoteBot te les rappelle à son démarrage.
@@ -119,6 +120,7 @@ Variables optionnelles :
 | `NOTEBOT_MODELE` | Modèle Claude utilisé | `claude-sonnet-5-5` |
 | `NOTEBOT_NOTES` | Dossier contenant les notes | `notes/` à côté du script |
 | `NOTEBOT_FICHES` | Dossier où sont enregistrées les fiches | `fiches/` à côté du script |
+| `NOTEBOT_ACTIVITE` | Fichier du journal des jours de révision | `activite.json` à côté du script |
 | `NOTEBOT_CARTES` | Dossier où sont enregistrés les paquets de cartes mémoire | `cartes/` à côté du script |
 | `NOTEBOT_CONVERSATIONS` | Dossier où sont enregistrées les conversations exportées | `conversations/` à côté du script |
 | `NOTEBOT_PRIX_ENTREE` | Prix des tokens envoyés, en $ par million (pour estimer le coût) | aucun |
@@ -153,6 +155,7 @@ python script.py
 | `cherche <mot>` | Recherche rapide du texte exact dans tes notes, sans appel à l'API |
 | `aide` | Liste toutes les commandes, regroupées par usage, en indiquant celles qui utilisent l'API |
 | `erreurs` / `erreurs revoir` | Affiche le carnet des questions ratées / les révise gratuitement |
+| `bilan` | Ta série de jours de révision, tes 7 derniers jours et le résumé de ta semaine |
 | `revoir` | Liste les sujets à revoir aujourd'hui (révision espacée) |
 | `conso` | Affiche les appels et les tokens utilisés pendant la séance |
 | `export` | Enregistre la conversation dans `conversations/` |
@@ -172,6 +175,7 @@ notebot/
 ├── fiches/       # Fiches de révision générées, non versionnées
 ├── cartes/        # Paquets de cartes mémoire, non versionnés
 ├── conversations/  # Conversations exportées, non versionnées
+├── activite.json # Jours de révision (pour le bilan), non versionné
 ├── erreurs.json  # Carnet des questions ratées, non versionné
 ├── progres.json  # Résultats de tes quiz, non versionné
 └── README.md
@@ -192,7 +196,7 @@ notebot/
 python -m unittest -v
 ```
 
-Les 70 tests couvrent la lecture des notes (sous-dossiers, cours et sécurité compris), la boucle d'agent, les quiz, l'examen blanc (avec une horloge factice), le carnet d'erreurs, la progression, la révision espacée, les fiches, l'export et les cartes mémoire. Ils remplacent l'API par un faux client : ils ne coûtent rien, ne demandent pas de clé et s'exécutent en moins d'une seconde. Sur GitHub, ils tournent automatiquement à chaque push avec Python 3.11, 3.12 et 3.13.
+Les 77 tests couvrent la lecture des notes (sous-dossiers, cours et sécurité compris), la boucle d'agent, les quiz, l'examen blanc (avec une horloge factice), le carnet d'erreurs, le bilan, la progression, la révision espacée, les fiches, l'export et les cartes mémoire. Ils remplacent l'API par un faux client : ils ne coûtent rien, ne demandent pas de clé et s'exécutent en moins d'une seconde. Sur GitHub, ils tournent automatiquement à chaque push avec Python 3.11, 3.12 et 3.13.
 
 ## Publier tes changements
 

@@ -24,6 +24,7 @@ DOSSIER = Path(os.environ.get("NOTEBOT_NOTES", Path(__file__).parent / "notes"))
 FICHES = Path(os.environ.get("NOTEBOT_FICHES", Path(__file__).parent / "fiches")).resolve()
 CONVERSATIONS = Path(os.environ.get("NOTEBOT_CONVERSATIONS", Path(__file__).parent / "conversations")).resolve()
 CARTES = Path(os.environ.get("NOTEBOT_CARTES", Path(__file__).parent / "cartes")).resolve()
+ACTIVITE = Path(os.environ.get("NOTEBOT_ACTIVITE", Path(__file__).parent / "activite.json")).resolve()
 ERREURS = Path(os.environ.get("NOTEBOT_ERREURS", Path(__file__).parent / "erreurs.json")).resolve()
 PROGRES = Path(os.environ.get("NOTEBOT_PROGRES", Path(__file__).parent / "progres.json")).resolve()
 MAX_TOURS = 10
@@ -1183,7 +1184,8 @@ def reviser_carnet(fichier=None, demander=None, afficher=print):
     if not carnet["cartes"]:
         afficher("\n" + resume_carnet(carnet))
         return 0
-    reviser_paquet(carnet, demander=demander, afficher=afficher)
+    _, vues = reviser_paquet(carnet, demander=demander, afficher=afficher)
+    noter_activite("erreurs", vues)
     avant = len(carnet["cartes"])
     carnet["cartes"] = [c for c in carnet["cartes"] if c.get("serie", 0) < REUSSITES_POUR_RETIRER]
     retirees = avant - len(carnet["cartes"])
@@ -1192,6 +1194,118 @@ def reviser_carnet(fichier=None, demander=None, afficher=print):
         afficher(f"{retirees} erreur{'s' if retirees > 1 else ''} maîtrisée{'s' if retirees > 1 else ''} "
                  f"et retirée{'s' if retirees > 1 else ''} du carnet. Il en reste {len(carnet['cartes'])}.")
     return retirees
+
+
+# --------------------------------------------------------------------------
+# Bilan : jours de révision, série de jours d'affilée et résumé de la semaine
+# --------------------------------------------------------------------------
+
+# Ce que NoteBot compte chaque jour, avec son libellé dans le bilan
+ACTIVITES = {
+    "questions": "question posée", "quiz": "quiz", "examen": "examen blanc",
+    "cartes": "carte révisée", "erreurs": "erreur révisée",
+}
+JOURS_SEMAINE = "LMMJVSD"
+
+
+def charger_activite(fichier=None):
+    """Lit le journal {'AAAA-MM-JJ': {'quiz': 2, ...}}. Un fichier absent ou abîmé donne {}."""
+    try:
+        donnees = json.loads((fichier or ACTIVITE).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(donnees, dict):
+        return {}
+    journal = {}
+    for jour, compteurs in donnees.items():
+        try:
+            dt.date.fromisoformat(jour)
+        except (TypeError, ValueError):
+            continue
+        if isinstance(compteurs, dict):
+            journal[jour] = {k: v for k, v in compteurs.items() if k in ACTIVITES and isinstance(v, int) and v > 0}
+    return journal
+
+
+def noter_activite(type_activite, nombre=1, fichier=None, date=None):
+    """Ajoute `nombre` au compteur du jour. Ne lève jamais d'erreur : le bilan ne doit pas gêner la révision."""
+    if type_activite not in ACTIVITES or nombre <= 0:
+        return False
+    fichier = fichier or ACTIVITE
+    journal = charger_activite(fichier)
+    jour = journal.setdefault((date or dt.date.today()).isoformat(), {})
+    jour[type_activite] = jour.get(type_activite, 0) + nombre
+    try:
+        fichier.parent.mkdir(parents=True, exist_ok=True)
+        fichier.write_text(json.dumps(journal, ensure_ascii=False, indent=2, sort_keys=True), encoding="utf-8")
+    except OSError:
+        return False
+    return True
+
+
+def series(journal, aujourdhui=None):
+    """Retourne (série actuelle, meilleure série) en jours d'affilée avec au moins une activité.
+    La série actuelle compte encore si le dernier jour actif est hier : il reste la journée pour la prolonger."""
+    aujourdhui = aujourdhui or dt.date.today()
+    jours = sorted({dt.date.fromisoformat(j) for j, c in journal.items() if c})
+    meilleure = actuelle_fin = 0
+    longueur = 0
+    precedent = None
+    for jour in jours:
+        longueur = longueur + 1 if precedent and (jour - precedent).days == 1 else 1
+        meilleure = max(meilleure, longueur)
+        precedent = jour
+    if precedent and (aujourdhui - precedent).days <= 1:
+        actuelle_fin = longueur
+    return actuelle_fin, meilleure
+
+
+def pluriel(nombre, libelle):
+    """'1 quiz', '2 questions posées' : met chaque mot du libellé au pluriel si besoin."""
+    if nombre <= 1:
+        return f"{nombre} {libelle}"
+    mots = [m if m.endswith(("s", "x", "z")) else m + "s" for m in libelle.split()]
+    return f"{nombre} {' '.join(mots)}"
+
+
+def texte_bilan(journal, historique, carnet, aujourdhui=None):
+    aujourdhui = aujourdhui or dt.date.today()
+    actuelle, meilleure = series(journal, aujourdhui)
+    if actuelle:
+        lignes = [f"Série en cours : {pluriel(actuelle, 'jour')} de révision d'affilée (meilleure : {meilleure})."]
+        if not journal.get(aujourdhui.isoformat()):
+            lignes.append("Tu n'as pas encore révisé aujourd'hui : un quiz ou quelques cartes suffisent pour la prolonger.")
+    else:
+        lignes = ["Pas de série en cours." + (f" Ta meilleure : {pluriel(meilleure, 'jour')}." if meilleure else "")
+                  + " Révise aujourd'hui pour en commencer une."]
+
+    semaine = [aujourdhui - dt.timedelta(days=i) for i in range(6, -1, -1)]
+    lignes += ["", "7 derniers jours :",
+               "  " + " ".join(JOURS_SEMAINE[j.weekday()] for j in semaine),
+               "  " + " ".join("■" if journal.get(j.isoformat()) else "·" for j in semaine)]
+
+    totaux = {}
+    for jour in semaine:
+        for cle, valeur in journal.get(jour.isoformat(), {}).items():
+            totaux[cle] = totaux.get(cle, 0) + valeur
+    if totaux:
+        lignes += ["", "Cette semaine :"]
+        lignes += [f"- {pluriel(totaux[cle], libelle)}" for cle, libelle in ACTIVITES.items() if totaux.get(cle)]
+        debut = semaine[0].isoformat()
+        recents = [q for q in historique if str(q.get("date", ""))[:10] >= debut]
+        if recents:
+            moyenne = round(100 * sum(q["points"] for q in recents) / sum(q["total"] for q in recents))
+            lignes.append(f"- Score moyen aux quiz et examens : {moyenne} %")
+
+    a_faire = []
+    a_revoir = sujets_a_revoir(historique, aujourdhui)
+    if a_revoir:
+        a_faire.append(f"{pluriel(len(a_revoir), 'sujet')} à revoir aujourd'hui ('quiz revoir')")
+    if carnet["cartes"]:
+        a_faire.append(f"{pluriel(len(carnet['cartes']), 'erreur')} dans ton carnet ('erreurs revoir')")
+    if a_faire:
+        lignes += ["", "À faire :"] + [f"- {texte}" for texte in a_faire]
+    return "\n".join(lignes)
 
 
 # --------------------------------------------------------------------------
@@ -1288,6 +1402,7 @@ COMMANDES = [
         ("progres", "tes scores de quiz par sujet, les plus faibles en premier", False),
         ("erreurs", "ton carnet des questions ratées ; 'erreurs revoir' pour les réviser", False),
         ("revoir", "les sujets à réviser aujourd'hui (révision espacée)", False),
+        ("bilan", "ta série de jours de révision et le résumé de ta semaine", False),
     ]),
     ("Gérer la séance", [
         ("conso", "appels à l'API et tokens utilisés depuis le lancement", False),
@@ -1318,6 +1433,9 @@ def main():
     conversation = Conversation(anthropic.Anthropic())
     print("NoteBot prêt ! Pose ta question sur tes notes, ou tape 'aide' pour voir toutes les commandes "
           "(quiz, fiche, revoir...). 'quitter' pour sortir.")
+    actuelle, _ = series(charger_activite())
+    if actuelle:
+        print(f"Série en cours : {pluriel(actuelle, 'jour')} de révision d'affilée. Tape 'bilan' pour le détail.")
     a_revoir = sujets_a_revoir(charger_progres())
     if a_revoir:
         noms = ", ".join(sujet for sujet, _, _ in a_revoir)
@@ -1331,6 +1449,9 @@ def main():
             break
         if question.lower() in ("quitter", "exit", "q"):
             break
+        if question.lower() == "bilan":
+            print("\n" + texte_bilan(charger_activite(), charger_progres(), charger_carnet()))
+            continue
         if question.lower() == "erreurs":
             print("\n" + resume_carnet(charger_carnet()))
             continue
@@ -1402,7 +1523,8 @@ def main():
                     print("\nImpossible d'enregistrer les cartes :", erreur)
                 if paquet is None:
                     continue
-            reviser_paquet(paquet)
+            _, vues = reviser_paquet(paquet)
+            noter_activite("cartes", vues)
             try:
                 sauver_paquet(paquet, chemin)
             except OSError as erreur:
@@ -1433,6 +1555,8 @@ def main():
                 print("\nErreur :", erreur)
                 continue
             try:
+                if verdicts:
+                    noter_activite("examen")
                 if verdicts and enregistrer_quiz(sujet or COURS or "", verdicts, niveau="examen"):
                     print("Résultat enregistré. Tape 'progres' pour voir ton évolution.")
             except OSError as erreur:
@@ -1457,6 +1581,8 @@ def main():
             except TropDEtapes as erreur:
                 print("\nErreur :", erreur)
                 continue
+            if verdicts:
+                noter_activite("quiz")
             try:
                 if enregistrer_quiz(sujet or COURS or "", verdicts, niveau=niveau):
                     print("Résultat enregistré. Tape 'progres' pour voir ton évolution.")
@@ -1473,6 +1599,7 @@ def main():
             print("\nErreur :", erreur)
             continue
 
+        noter_activite("questions")
         for outil in outils:
             print(f"  [outil] {outil['nom']}({outil['arguments']})")
         print("\nNoteBot :", texte)
