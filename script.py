@@ -465,6 +465,9 @@ def echanges(messages):
 
 def question_affichee(question):
     """Remplace les consignes internes du quiz par un texte lisible dans l'export."""
+    if question.startswith("Méthode Feynman : "):
+        trouve = re.search(r"« (.+?) ».*?Mon explication :\n(.*?)\n\nConsulte d'abord", question, re.DOTALL)
+        return f"*Méthode Feynman : {trouve.group(1)}*\n\n{trouve.group(2)}" if trouve else "*Méthode Feynman*"
     if question.startswith("Mode examen : "):
         return "*Examen blanc : mes réponses à corriger*"
     if question.startswith("Mode quiz, question "):
@@ -767,8 +770,13 @@ def charger_progres(fichier=None):
 def enregistrer_quiz(sujet, verdicts, fichier=None, date=None, niveau=NIVEAU_PAR_DEFAUT):
     """Ajoute le résultat d'un quiz à l'historique. Un quiz sans réponse notée n'est pas gardé.
     Retourne True si le résultat a été enregistré."""
-    fichier = fichier or PROGRES
     points, total = points_quiz(verdicts)
+    return enregistrer_resultat(sujet, points, total, fichier, date, niveau)
+
+
+def enregistrer_resultat(sujet, points, total, fichier=None, date=None, niveau=NIVEAU_PAR_DEFAUT):
+    """Ajoute un résultat (points sur total) à l'historique de progression."""
+    fichier = fichier or PROGRES
     if not total:
         return False
     historique = charger_progres(fichier)
@@ -1197,13 +1205,93 @@ def reviser_carnet(fichier=None, demander=None, afficher=print):
 
 
 # --------------------------------------------------------------------------
+# Méthode Feynman : l'étudiant explique une notion, Claude la compare à ses notes
+# --------------------------------------------------------------------------
+
+NOTE_FEYNMAN_A_RETRAVAILLER = 7  # sous cette note sur 10, la notion va dans le carnet d'erreurs
+
+
+def demande_feynman(notion, explication):
+    return (
+        f"Méthode Feynman : je t'explique « {notion} » avec mes propres mots, comme à quelqu'un qui ne connaît pas le sujet.\n\n"
+        f"Mon explication :\n{explication}\n\n"
+        "Consulte d'abord mes notes avec les outils, puis compare mon explication à ce qu'elles disent. "
+        "Commence ta réponse EXACTEMENT par une ligne « Note : X/10 » (X entier). Ensuite, en restant bref :\n"
+        "- Ce qui est juste\n- Ce qui manque ou est faux (le plus important d'abord)\n"
+        "- Une explication corrigée en 3 ou 4 phrases simples, en citant le fichier.\n"
+        "Juge la justesse et la clarté, pas le style. Si mes notes ne parlent pas de cette notion, dis-le."
+    )
+
+
+def lire_note_feynman(texte):
+    """Retourne la note sur 10 (entre 0 et 10) trouvée dans la réponse, ou None."""
+    trouve = re.search(r"Note\s*\**\s*:\s*\**\s*(\d+(?:[.,]\d+)?)\s*/\s*10", texte, re.IGNORECASE)
+    if not trouve:
+        return None
+    note = float(trouve.group(1).replace(",", "."))
+    return note if 0 <= note <= 10 else None
+
+
+def sans_note(texte):
+    """Retire la ligne « Note : X/10 » du début de la réponse."""
+    lignes = texte.strip().splitlines()
+    if lignes and lire_note_feynman(lignes[0]) is not None:
+        lignes = lignes[1:]
+    return "\n".join(lignes).strip()
+
+
+def lire_explication(demander):
+    """Lit une explication sur plusieurs lignes, terminée par une ligne vide.
+    Retourne None si l'étudiant n'écrit rien ou tape 'stop'."""
+    lignes = []
+    while True:
+        try:
+            ligne = demander("... " if lignes else "Ton explication : ")
+        except (EOFError, KeyboardInterrupt):
+            return None
+        if not lignes and ligne.strip().lower() in ("", "stop", "q", "quitter"):
+            return None
+        if not ligne.strip():
+            return "\n".join(lignes)
+        lignes.append(ligne.rstrip())
+
+
+def lancer_feynman(conversation, notion, demander=None, afficher=print):
+    """Demande une explication, la fait évaluer, puis l'enregistre dans la progression.
+    Sous 7/10, la notion et sa correction vont dans le carnet d'erreurs. Retourne la note, ou None."""
+    demander = demander or input
+    afficher(f"\nExplique « {notion} » avec tes propres mots, comme à quelqu'un qui ne connaît pas le sujet. "
+             "Écris sur autant de lignes que tu veux, puis laisse une ligne vide pour terminer ('stop' pour annuler).")
+    explication = lire_explication(demander)
+    if explication is None:
+        afficher("\nExplication annulée.")
+        return None
+    texte, outils = conversation.envoyer(demande_feynman(notion, explication))
+    for outil in outils:
+        afficher(f"  [outil] {outil['nom']}({outil['arguments']})")
+    afficher(f"\nNoteBot : {texte}")
+    note = lire_note_feynman(texte)
+    if note is None:
+        afficher("\n(Je n'ai pas trouvé de note sur 10 dans la réponse : rien n'est enregistré.)")
+        return None
+    try:
+        enregistrer_resultat(notion, note, 10, niveau="feynman")
+    except OSError as erreur:
+        afficher(f"\nImpossible d'enregistrer le résultat : {erreur}")
+    noter_activite("explications")
+    if note < NOTE_FEYNMAN_A_RETRAVAILLER and noter_erreur(f"Explique : {notion}", sans_note(texte), notion):
+        afficher(f"\n{note:g}/10 : cette notion est ajoutée à ton carnet d'erreurs ('erreurs revoir').")
+    return note
+
+
+# --------------------------------------------------------------------------
 # Bilan : jours de révision, série de jours d'affilée et résumé de la semaine
 # --------------------------------------------------------------------------
 
 # Ce que NoteBot compte chaque jour, avec son libellé dans le bilan
 ACTIVITES = {
     "questions": "question posée", "quiz": "quiz", "examen": "examen blanc",
-    "cartes": "carte révisée", "erreurs": "erreur révisée",
+    "cartes": "carte révisée", "erreurs": "erreur révisée", "explications": "explication Feynman",
 }
 JOURS_SEMAINE = "LMMJVSD"
 
@@ -1389,6 +1477,7 @@ COMMANDES = [
         ("quiz [sujet]", f"{QUIZ_QUESTIONS} questions sur tes notes, corrigées une par une ('stop' pour arrêter)", True),
         ("quiz difficile [sujet]", "questions plus exigeantes (ou 'quiz facile' pour plus simple)", True),
         ("quiz revoir", "quiz sur le sujet le plus en retard dans ta révision", True),
+        ("feynman <notion>", "explique une notion avec tes mots, Claude te note sur 10", True),
         ("examen [minutes] [sujet]", f"examen blanc : {EXAMEN_QUESTIONS} questions chronométrées, corrigées à la fin", True),
         ("fiche <sujet>", "génère une fiche de révision dans fiches/", True),
         ("cartes <sujet>", "révise un paquet de cartes mémoire (créé avec l'API la première fois)", False),
@@ -1449,6 +1538,18 @@ def main():
             break
         if question.lower() in ("quitter", "exit", "q"):
             break
+        if question.lower() == "feynman" or question.lower().startswith("feynman "):
+            notion = question[7:].strip()
+            if not notion:
+                print("Précise la notion à expliquer, par exemple : feynman les pointeurs")
+                continue
+            try:
+                lancer_feynman(conversation, notion)
+            except anthropic.APIError as erreur:
+                print("\nErreur de l'API :", erreur)
+            except TropDEtapes as erreur:
+                print("\nErreur :", erreur)
+            continue
         if question.lower() == "bilan":
             print("\n" + texte_bilan(charger_activite(), charger_progres(), charger_carnet()))
             continue

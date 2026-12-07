@@ -543,6 +543,65 @@ class TestCarnetErreurs(AvecDossierTemporaire):
         self.assertIn("vide", affiche[0])
 
 
+class TestFeynman(AvecDossierTemporaire):
+    REPONSE = ("**Note : 6/10**\nJuste : l'adresse mémoire.\nManque : le déréférencement avec *.\n"
+               "Corrigé : un pointeur contient l'adresse d'une variable (pointeurs.txt).")
+
+    def test_lire_note(self):
+        self.assertEqual(s.lire_note_feynman("Note : 8/10\nBien."), 8)
+        self.assertEqual(s.lire_note_feynman(self.REPONSE), 6)
+        self.assertEqual(s.lire_note_feynman("note: 7,5 / 10"), 7.5)
+        self.assertIsNone(s.lire_note_feynman("Note : 12/10"))
+        self.assertIsNone(s.lire_note_feynman("Très bien !"))
+        self.assertTrue(s.sans_note(self.REPONSE).startswith("Juste :"))
+
+    def test_lire_explication_sur_plusieurs_lignes(self):
+        saisies = iter(["Un pointeur, c'est", "  une adresse.  ", "", "ignoré"])
+        self.assertEqual(s.lire_explication(lambda _: next(saisies)), "Un pointeur, c'est\n  une adresse.")
+        self.assertIsNone(s.lire_explication(lambda _: ""))
+        self.assertIsNone(s.lire_explication(lambda _: "stop"))
+
+    def lancer(self, reponse, saisies):
+        client = FauxClient(reponse_api(bloc_texte(reponse)))
+        saisies = iter(saisies)
+        affiche = []
+        note = s.lancer_feynman(s.Conversation(client), "les pointeurs", demander=lambda _: next(saisies),
+                                afficher=lambda *a: affiche.append(" ".join(map(str, a))))
+        return note, client, affiche
+
+    def test_note_basse_ajoutee_au_carnet(self):
+        note, client, affiche = self.lancer(self.REPONSE, ["Une adresse.", ""])
+        self.assertEqual(note, 6)
+        self.assertIn("Mon explication :\nUne adresse.\n", client.recus[0][-1]["content"])
+        self.assertEqual(s.charger_progres()[0]["points"], 6)
+        self.assertEqual(s.charger_progres()[0]["total"], 10)
+        carnet = s.charger_carnet()["cartes"]
+        self.assertEqual(carnet[0]["question"], "Explique : les pointeurs")
+        self.assertTrue(carnet[0]["reponse"].startswith("Juste :"))
+        self.assertEqual(s.charger_activite()[dt.date.today().isoformat()], {"explications": 1})
+        self.assertIn("ajoutée à ton carnet", affiche[-1])
+
+    def test_bonne_note_pas_dans_le_carnet(self):
+        note, _, _ = self.lancer("Note : 9/10\nTrès clair.", ["Explication.", ""])
+        self.assertEqual(note, 9)
+        self.assertEqual(s.charger_carnet()["cartes"], [])
+
+    def test_sans_note_rien_n_est_enregistre(self):
+        note, _, affiche = self.lancer("Bonne explication !", ["Explication.", ""])
+        self.assertIsNone(note)
+        self.assertEqual(s.charger_progres(), [])
+        self.assertIn("rien n'est enregistré", affiche[-1])
+
+    def test_annulation_sans_appel(self):
+        note, client, _ = self.lancer(self.REPONSE, ["stop"])
+        self.assertIsNone(note)
+        self.assertEqual(client.recus, [])
+
+    def test_export_lisible(self):
+        texte = s.question_affichee(s.demande_feynman("les AVL", "Un arbre\néquilibré."))
+        self.assertEqual(texte, "*Méthode Feynman : les AVL*\n\nUn arbre\néquilibré.")
+
+
 class TestBilan(AvecDossierTemporaire):
     AUJOURDHUI = dt.date(2026, 12, 6)  # un dimanche
 
@@ -751,7 +810,7 @@ class TestCartes(AvecDossierTemporaire):
 class TestAide(unittest.TestCase):
     def test_toutes_les_commandes_sont_listees(self):
         aide = s.texte_aide()
-        for commande in ("quiz revoir", "examen [minutes] [sujet]", "erreurs", "bilan", "cartes <sujet>", "cours <nom>", "fiche <sujet>", "cherche <mot>", "progres",
+        for commande in ("quiz revoir", "examen [minutes] [sujet]", "erreurs", "bilan", "feynman <notion>", "cartes <sujet>", "cours <nom>", "fiche <sujet>", "cherche <mot>", "progres",
                          "revoir", "conso", "export", "reset", "quitter"):
             self.assertIn(commande, aide)
 
