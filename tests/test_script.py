@@ -60,7 +60,7 @@ class FauxClient:
 class AvecDossierTemporaire(unittest.TestCase):
     """Fait pointer tous les dossiers et fichiers de NoteBot vers un dossier temporaire."""
 
-    CHEMINS = ("DOSSIER", "FICHES", "CONVERSATIONS", "CARTES", "PROGRES", "ERREURS", "ACTIVITE")
+    CHEMINS = ("DOSSIER", "FICHES", "CONVERSATIONS", "CARTES", "PROGRES", "ERREURS", "ACTIVITE", "EXAMENS")
 
     def setUp(self):
         self._tmp = tempfile.TemporaryDirectory()
@@ -73,6 +73,7 @@ class AvecDossierTemporaire(unittest.TestCase):
         s.PROGRES = self.racine / "progres.json"
         s.ERREURS = self.racine / "erreurs.json"
         s.ACTIVITE = self.racine / "activite.json"
+        s.EXAMENS = self.racine / "examens.json"
         s.DOSSIER.mkdir()
         self._consommation = s.CONSOMMATION
         s.CONSOMMATION = s.Consommation()
@@ -602,6 +603,87 @@ class TestFeynman(AvecDossierTemporaire):
         self.assertEqual(texte, "*Méthode Feynman : les AVL*\n\nUn arbre\néquilibré.")
 
 
+class TestPlanning(AvecDossierTemporaire):
+    AUJOURDHUI = dt.date(2026, 12, 8)  # un mardi
+
+    def setUp(self):
+        super().setUp()
+        self.note("INF1120/pointeurs.txt", "x")
+        self.note("INF1120/avl.md", "x")
+        self.note("INF1120/tri-rapide.md", "x")
+        self.note("MAT1600/matrices.md", "x")
+
+    def test_lire_date(self):
+        a = self.AUJOURDHUI
+        self.assertEqual(s.lire_date("2026-12-15", a), dt.date(2026, 12, 15))
+        self.assertEqual(s.lire_date("15/12", a), dt.date(2026, 12, 15))
+        self.assertEqual(s.lire_date("5/1", a), dt.date(2027, 1, 5))  # déjà passé cette année
+        self.assertEqual(s.lire_date("15/12/2027", a), dt.date(2027, 12, 15))
+        for texte in ("31/02", "demain", "15-12", ""):
+            self.assertIsNone(s.lire_date(texte, a), texte)
+
+    def test_dernier_score(self):
+        historique = [{"sujet": "Les pointeurs", "points": 1, "total": 5},
+                      {"sujet": "pointeurs", "points": 4, "total": 5},
+                      {"sujet": "tri rapide", "points": 2, "total": 4}]
+        self.assertEqual(s.dernier_score(Path("pointeurs.txt"), historique), 80)
+        self.assertEqual(s.dernier_score(Path("tri-rapide.md"), historique), 50)
+        self.assertIsNone(s.dernier_score(Path("avl.md"), historique))
+
+    def test_plan_jamais_testees_puis_plus_faibles_et_veille(self):
+        historique = [{"sujet": "pointeurs", "points": 1, "total": 5}, {"sujet": "tri rapide", "points": 4, "total": 5}]
+        plan = s.plan_revision("INF1120", dt.date(2026, 12, 12), historique, self.AUJOURDHUI)
+        self.assertEqual([jour.day for jour, _ in plan], [8, 9, 10, 11])
+        self.assertIn("relis INF1120/avl.md puis 'quiz avl' (jamais testée)", plan[0][1][0])
+        self.assertIn("pointeurs.txt", plan[1][1][0])
+        self.assertIn("(dernier score 20 %)", plan[1][1][0])
+        self.assertIn("tri-rapide.md", plan[2][1][0])
+        self.assertEqual(plan[3][1], ["examen blanc ('cours INF1120' puis 'examen')", "carnet d'erreurs ('erreurs revoir')"])
+
+    def test_plus_de_notes_que_de_jours(self):
+        plan = s.plan_revision("INF1120", dt.date(2026, 12, 10), [], self.AUJOURDHUI)
+        self.assertEqual([len(taches) for _, taches in plan], [3, 2])  # 3 notes en 1 jour, puis la veille
+
+    def test_plus_de_jours_que_de_notes(self):
+        plan = s.plan_revision("MAT1600", dt.date(2026, 12, 12), [], self.AUJOURDHUI)
+        self.assertTrue(all("matrices.md" in taches[0] for _, taches in plan[:3]))
+
+    def test_examen_demain_ou_passe(self):
+        plan = s.plan_revision(s.TOUT, dt.date(2026, 12, 9), [], self.AUJOURDHUI)
+        self.assertEqual(plan, [(self.AUJOURDHUI, ["examen blanc ('examen')", "carnet d'erreurs ('erreurs revoir')"])])
+        self.assertEqual(s.plan_revision(s.TOUT, self.AUJOURDHUI, [], self.AUJOURDHUI), [])
+
+    def test_programmer_puis_resumer_et_annuler(self):
+        texte = s.programmer_examen("12/12 inf1120", [], aujourdhui=self.AUJOURDHUI)
+        self.assertIn("l'examen INF1120, le sam 12 déc. (dans 4 jours)", texte)
+        self.assertIn("Aujourd'hui : relis INF1120/avl.md", texte)
+        self.assertIn("Demain : ", texte)
+        self.assertEqual(s.charger_examens(), {"INF1120": dt.date(2026, 12, 12)})
+        s.programmer_examen("20/12", [], aujourdhui=self.AUJOURDHUI)  # sans cours : toutes les notes
+        resume = s.resume_planning(s.charger_examens(), [], self.AUJOURDHUI)
+        self.assertLess(resume.index("INF1120 : sam 12 déc., dans 4 jours"), resume.index("Examen : dim 20 déc."))
+        self.assertIn("Examen INF1120 retiré", s.annuler_examen("inf1120"))
+        self.assertIn("Aucun examen enregistré", s.annuler_examen("Chimie"))
+        self.assertEqual(list(s.charger_examens()), [s.TOUT])
+
+    def test_cours_actif_utilise_par_defaut(self):
+        s.changer_cours("MAT1600")
+        s.programmer_examen("12/12", [], aujourdhui=self.AUJOURDHUI)
+        self.assertEqual(list(s.charger_examens()), ["MAT1600"])
+        # le plan d'un autre cours reste complet, même si MAT1600 est actif
+        self.assertEqual(len(s.notes_du_cours("INF1120")), 3)
+
+    def test_erreurs(self):
+        a = self.AUJOURDHUI
+        self.assertIn("pas compris la date", s.programmer_examen("bientôt INF1120", [], aujourdhui=a))
+        self.assertIn("déjà passée", s.programmer_examen("2026-12-08", [], aujourdhui=a))
+        self.assertIn("Je ne trouve pas de cours « Chimie »", s.programmer_examen("12/12 Chimie", [], aujourdhui=a))
+        self.assertEqual(s.charger_examens(), {})
+        self.assertIn("Aucun examen à venir", s.resume_planning({}, [], a))
+        s.EXAMENS.write_text("{abîmé")
+        self.assertEqual(s.charger_examens(), {})
+
+
 class TestBilan(AvecDossierTemporaire):
     AUJOURDHUI = dt.date(2026, 12, 6)  # un dimanche
 
@@ -810,7 +892,7 @@ class TestCartes(AvecDossierTemporaire):
 class TestAide(unittest.TestCase):
     def test_toutes_les_commandes_sont_listees(self):
         aide = s.texte_aide()
-        for commande in ("quiz revoir", "examen [minutes] [sujet]", "erreurs", "bilan", "feynman <notion>", "cartes <sujet>", "cours <nom>", "fiche <sujet>", "cherche <mot>", "progres",
+        for commande in ("quiz revoir", "examen [minutes] [sujet]", "erreurs", "bilan", "feynman <notion>", "planning <date> [cours]", "cartes <sujet>", "cours <nom>", "fiche <sujet>", "cherche <mot>", "progres",
                          "revoir", "conso", "export", "reset", "quitter"):
             self.assertIn(commande, aide)
 

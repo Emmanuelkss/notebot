@@ -24,6 +24,7 @@ DOSSIER = Path(os.environ.get("NOTEBOT_NOTES", Path(__file__).parent / "notes"))
 FICHES = Path(os.environ.get("NOTEBOT_FICHES", Path(__file__).parent / "fiches")).resolve()
 CONVERSATIONS = Path(os.environ.get("NOTEBOT_CONVERSATIONS", Path(__file__).parent / "conversations")).resolve()
 CARTES = Path(os.environ.get("NOTEBOT_CARTES", Path(__file__).parent / "cartes")).resolve()
+EXAMENS = Path(os.environ.get("NOTEBOT_EXAMENS", Path(__file__).parent / "examens.json")).resolve()
 ACTIVITE = Path(os.environ.get("NOTEBOT_ACTIVITE", Path(__file__).parent / "activite.json")).resolve()
 ERREURS = Path(os.environ.get("NOTEBOT_ERREURS", Path(__file__).parent / "erreurs.json")).resolve()
 PROGRES = Path(os.environ.get("NOTEBOT_PROGRES", Path(__file__).parent / "progres.json")).resolve()
@@ -1467,6 +1468,188 @@ def changer_cours(nom):
 
 
 # --------------------------------------------------------------------------
+# Planning : un plan de révision jour par jour jusqu'à la date d'un examen
+# --------------------------------------------------------------------------
+
+TOUT = "toutes mes notes"  # nom de l'examen quand il ne porte pas sur un cours précis
+JOURS = ["lun", "mar", "mer", "jeu", "ven", "sam", "dim"]
+MOIS = ["janv.", "févr.", "mars", "avr.", "mai", "juin", "juil.", "août", "sept.", "oct.", "nov.", "déc."]
+RAPPEL_JOURS = 14  # au démarrage, rappeler les examens des 14 prochains jours
+
+
+def date_courte(jour):
+    return f"{JOURS[jour.weekday()]} {jour.day} {MOIS[jour.month - 1]}"
+
+
+def lire_date(texte, aujourdhui=None):
+    """Accepte 'AAAA-MM-JJ', 'JJ/MM/AAAA' ou 'JJ/MM' (cette année, ou l'an prochain si la date est passée).
+    Retourne une date, ou None si le texte n'est pas une date valide."""
+    aujourdhui = aujourdhui or dt.date.today()
+    texte = texte.strip()
+    try:
+        if re.fullmatch(r"\d{4}-\d{2}-\d{2}", texte):
+            return dt.date.fromisoformat(texte)
+        trouve = re.fullmatch(r"(\d{1,2})/(\d{1,2})(?:/(\d{4}))?", texte)
+        if not trouve:
+            return None
+        jour, mois, annee = int(trouve.group(1)), int(trouve.group(2)), trouve.group(3)
+        if annee:
+            return dt.date(int(annee), mois, jour)
+        date = dt.date(aujourdhui.year, mois, jour)
+        return date if date >= aujourdhui else dt.date(aujourdhui.year + 1, mois, jour)
+    except ValueError:
+        return None
+
+
+def charger_examens(fichier=None):
+    """Lit les examens enregistrés : {cours: date}. Un fichier absent ou abîmé donne {}."""
+    try:
+        donnees = json.loads((fichier or EXAMENS).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    examens = {}
+    if isinstance(donnees, dict):
+        for cours, date in donnees.items():
+            try:
+                examens[cours] = dt.date.fromisoformat(date)
+            except (TypeError, ValueError):
+                continue
+    return examens
+
+
+def sauver_examens(examens, fichier=None):
+    fichier = fichier or EXAMENS
+    fichier.parent.mkdir(parents=True, exist_ok=True)
+    fichier.write_text(json.dumps({c: d.isoformat() for c, d in sorted(examens.items())},
+                                  ensure_ascii=False, indent=2), encoding="utf-8")
+
+
+def notes_du_cours(cours):
+    """Notes d'un cours (ou de tout le dossier pour TOUT), quel que soit le cours actif."""
+    global COURS
+    ancien, COURS = COURS, (None if cours == TOUT else cours)
+    try:
+        return fichiers_notes()
+    finally:
+        COURS = ancien
+
+
+def dernier_score(note, historique):
+    """Dernier score (en %) d'un sujet de quiz qui correspond au nom de la note, ou None si jamais testé.
+    'pointeurs.txt' correspond aux sujets « pointeurs », « les pointeurs », etc."""
+    nom = note.stem.lower().replace("_", " ").replace("-", " ")
+    score = None
+    for quiz in historique:  # dans l'ordre chronologique : le dernier gagne
+        sujet = quiz["sujet"].strip().lower()
+        if sujet and sujet != SUJET_GENERAL and (sujet in nom or nom in sujet):
+            score = round(100 * quiz["points"] / quiz["total"])
+    return score
+
+
+def plan_revision(cours, date_examen, historique, aujourdhui=None):
+    """Construit le plan : [(jour, [tâches])], d'aujourd'hui jusqu'à la veille de l'examen.
+    Les notes jamais testées passent en premier, puis les plus faibles. La veille est réservée
+    à un examen blanc et au carnet d'erreurs."""
+    aujourdhui = aujourdhui or dt.date.today()
+    nb_jours = (date_examen - aujourdhui).days
+    if nb_jours <= 0:
+        return []
+    jours = [aujourdhui + dt.timedelta(days=i) for i in range(nb_jours)]
+    commande_examen = "'examen'" if cours == TOUT else f"'cours {cours}' puis 'examen'"
+    veille = [f"examen blanc ({commande_examen})", "carnet d'erreurs ('erreurs revoir')"]
+    if nb_jours == 1:
+        return [(jours[0], veille)]
+
+    notes = [(note, dernier_score(note, historique)) for note in notes_du_cours(cours)]
+    notes.sort(key=lambda n: (n[1] is not None, n[1] or 0, nom_note(n[0]).lower()))
+    jours_etude = jours[:-1]
+    plan = []
+    if not notes:
+        plan = [(jour, ["'quiz revoir' et 'cartes' sur tes sujets de ce cours"]) for jour in jours_etude]
+    else:
+        par_jour = -(-len(notes) // len(jours_etude))  # arrondi au-dessus
+        for i, jour in enumerate(jours_etude):
+            if len(notes) >= len(jours_etude):
+                du_jour = notes[i * par_jour:(i + 1) * par_jour]
+            else:
+                du_jour = [notes[i % len(notes)]]  # plus de jours que de notes : on repasse sur les plus faibles
+            taches = []
+            for note, score in du_jour:
+                etat = "jamais testée" if score is None else f"dernier score {score} %"
+                taches.append(f"relis {nom_note(note)} puis 'quiz {note.stem}' ({etat})")
+            plan.append((jour, taches or ["'erreurs revoir' et 'cartes' pour consolider"]))
+    return plan + [(jours[-1], veille)]
+
+
+def texte_planning(cours, date_examen, historique, aujourdhui=None):
+    aujourdhui = aujourdhui or dt.date.today()
+    nb_jours = (date_examen - aujourdhui).days
+    titre = "ton examen" if cours == TOUT else f"l'examen {cours}"
+    lignes = [f"Plan de révision pour {titre}, le {date_courte(date_examen)} "
+              f"(dans {pluriel(nb_jours, 'jour')}) :", ""]
+    for jour, taches in plan_revision(cours, date_examen, historique, aujourdhui):
+        quand = "Aujourd'hui" if jour == aujourdhui else ("Demain" if (jour - aujourdhui).days == 1 else date_courte(jour))
+        lignes.append(f"{quand} : " + " ; ".join(taches))
+    lignes += ["", "Le plan se recalcule avec tes derniers scores : tape 'planning' chaque jour pour voir le tien."]
+    return "\n".join(lignes)
+
+
+def programmer_examen(arguments, historique, fichier=None, aujourdhui=None):
+    """'planning 15/12 INF1120' : enregistre l'examen et retourne le plan, ou un message d'erreur."""
+    aujourdhui = aujourdhui or dt.date.today()
+    morceau, _, cours = arguments.strip().partition(" ")
+    date = lire_date(morceau, aujourdhui)
+    if date is None:
+        return "Je n'ai pas compris la date. Exemples : planning 15/12 INF1120, planning 2026-12-15"
+    if date <= aujourdhui:
+        return "Cette date est déjà passée (ou c'est aujourd'hui) : donne une date à venir."
+    cours = cours.strip() or COURS or TOUT
+    if cours != TOUT:
+        trouve = trouver_cours(cours)
+        if trouve is None:
+            noms = ", ".join(n for n, _ in liste_cours())
+            return f"Je ne trouve pas de cours « {cours} »." + (f" Tes cours : {noms}." if noms else "")
+        cours = trouve
+    examens = charger_examens(fichier)
+    examens[cours] = date
+    sauver_examens(examens, fichier)
+    return texte_planning(cours, date, historique, aujourdhui)
+
+
+def examens_a_venir(examens, aujourdhui=None):
+    aujourdhui = aujourdhui or dt.date.today()
+    return sorted(((c, d) for c, d in examens.items() if d > aujourdhui), key=lambda x: x[1])
+
+
+def resume_planning(examens, historique, aujourdhui=None):
+    """'planning' tout court : les examens à venir et ce qu'il y a à faire aujourd'hui pour chacun."""
+    aujourdhui = aujourdhui or dt.date.today()
+    a_venir = examens_a_venir(examens, aujourdhui)
+    if not a_venir:
+        return ("Aucun examen à venir. Enregistre-en un avec : planning <date> [cours], "
+                "par exemple planning 15/12 INF1120")
+    lignes = ["Tes examens à venir :", ""]
+    for cours, date in a_venir:
+        plan = plan_revision(cours, date, historique, aujourdhui)
+        nom = "Examen" if cours == TOUT else cours
+        lignes.append(f"- {nom} : {date_courte(date)}, dans {pluriel((date - aujourdhui).days, 'jour')}")
+        lignes.append(f"  Aujourd'hui : {' ; '.join(plan[0][1])}")
+    lignes += ["", "'planning <date> [cours]' pour voir le plan complet ou changer une date, "
+                   "'planning annuler <cours>' pour retirer un examen."]
+    return "\n".join(lignes)
+
+
+def annuler_examen(cours, fichier=None):
+    examens = charger_examens(fichier)
+    cle = next((c for c in examens if c.lower() == (cours.strip() or TOUT).lower()), None)
+    if cle is None:
+        return f"Aucun examen enregistré pour « {cours.strip() or TOUT} »."
+    del examens[cle]
+    sauver_examens(examens, fichier)
+    return f"Examen {cle} retiré du planning."
+
+
+# --------------------------------------------------------------------------
 # Aide : toutes les commandes, regroupées par usage
 # --------------------------------------------------------------------------
 
@@ -1492,6 +1675,7 @@ COMMANDES = [
         ("erreurs", "ton carnet des questions ratées ; 'erreurs revoir' pour les réviser", False),
         ("revoir", "les sujets à réviser aujourd'hui (révision espacée)", False),
         ("bilan", "ta série de jours de révision et le résumé de ta semaine", False),
+        ("planning <date> [cours]", "plan de révision jour par jour jusqu'à un examen ; 'planning' pour aujourd'hui", False),
     ]),
     ("Gérer la séance", [
         ("conso", "appels à l'API et tokens utilisés depuis le lancement", False),
@@ -1522,6 +1706,11 @@ def main():
     conversation = Conversation(anthropic.Anthropic())
     print("NoteBot prêt ! Pose ta question sur tes notes, ou tape 'aide' pour voir toutes les commandes "
           "(quiz, fiche, revoir...). 'quitter' pour sortir.")
+    for cours, date in examens_a_venir(charger_examens()):
+        restant = (date - dt.date.today()).days
+        if restant <= RAPPEL_JOURS:
+            nom = "Examen" if cours == TOUT else f"Examen {cours}"
+            print(f"{nom} dans {pluriel(restant, 'jour')} ({date_courte(date)}). Tape 'planning' pour le plan du jour.")
     actuelle, _ = series(charger_activite())
     if actuelle:
         print(f"Série en cours : {pluriel(actuelle, 'jour')} de révision d'affilée. Tape 'bilan' pour le détail.")
@@ -1549,6 +1738,19 @@ def main():
                 print("\nErreur de l'API :", erreur)
             except TropDEtapes as erreur:
                 print("\nErreur :", erreur)
+            continue
+        if question.lower() == "planning":
+            print("\n" + resume_planning(charger_examens(), charger_progres()))
+            continue
+        if question.lower().startswith("planning "):
+            arguments = question[9:].strip()
+            try:
+                if arguments.lower() == "annuler" or arguments.lower().startswith("annuler "):
+                    print("\n" + annuler_examen(arguments[7:]))
+                else:
+                    print("\n" + programmer_examen(arguments, charger_progres()))
+            except OSError as erreur:
+                print("\nImpossible d'enregistrer le planning :", erreur)
             continue
         if question.lower() == "bilan":
             print("\n" + texte_bilan(charger_activite(), charger_progres(), charger_carnet()))
