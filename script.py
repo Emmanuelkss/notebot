@@ -1,4 +1,5 @@
 import datetime as dt
+import difflib
 import json
 import logging
 import os
@@ -24,6 +25,7 @@ DOSSIER = Path(os.environ.get("NOTEBOT_NOTES", Path(__file__).parent / "notes"))
 FICHES = Path(os.environ.get("NOTEBOT_FICHES", Path(__file__).parent / "fiches")).resolve()
 CONVERSATIONS = Path(os.environ.get("NOTEBOT_CONVERSATIONS", Path(__file__).parent / "conversations")).resolve()
 CARTES = Path(os.environ.get("NOTEBOT_CARTES", Path(__file__).parent / "cartes")).resolve()
+GLOSSAIRES = Path(os.environ.get("NOTEBOT_GLOSSAIRES", Path(__file__).parent / "glossaires")).resolve()
 EXAMENS = Path(os.environ.get("NOTEBOT_EXAMENS", Path(__file__).parent / "examens.json")).resolve()
 ACTIVITE = Path(os.environ.get("NOTEBOT_ACTIVITE", Path(__file__).parent / "activite.json")).resolve()
 ERREURS = Path(os.environ.get("NOTEBOT_ERREURS", Path(__file__).parent / "erreurs.json")).resolve()
@@ -1650,6 +1652,117 @@ def annuler_examen(cours, fichier=None):
 
 
 # --------------------------------------------------------------------------
+# Glossaire : termes clés extraits une fois avec l'API, puis définitions instantanées
+# --------------------------------------------------------------------------
+
+def demande_glossaire():
+    portee = f"du cours « {COURS} »" if COURS else "de toutes mes notes"
+    return (
+        f"Crée le glossaire {portee}. Liste d'abord mes notes, puis lis-les toutes avec les outils. "
+        f"Si je n'ai aucune note, réponds uniquement : {AUCUNE_NOTE}\n\n"
+        "Sinon, réponds UNIQUEMENT avec le glossaire, sans introduction : entre 15 et 40 termes clés "
+        "(notions, définitions, mots techniques, sigles), un par ligne, dans ce format exact :\n"
+        "Terme : définition courte et précise en une phrase, fidèle à mes notes (fichier)\n\n"
+        "Pour un sigle, mets le sigle comme terme et sa forme longue dans la définition."
+    )
+
+
+def normaliser(texte):
+    """Minuscules, sans accents ni espaces superflus : pour comparer des termes."""
+    sans_accents = unicodedata.normalize("NFKD", texte).encode("ascii", "ignore").decode()
+    return " ".join(re.sub(r"[^a-z0-9+#]+", " ", sans_accents.lower()).split())
+
+
+def lire_glossaire(texte):
+    """Extrait [{'terme', 'definition', 'source'}] d'une réponse au format « Terme : définition (fichier) ».
+    Les doublons (mêmes termes à l'accent ou à la majuscule près) sont ignorés."""
+    termes, vus = [], set()
+    for ligne in texte.splitlines():
+        ligne = re.sub(r"^\s*(?:[-*•]|\d+[.)])\s*", "", ligne.strip())
+        trouve = re.match(r"^\**([^:*]{1,80}?)\**\s*:\s*\**\s*(.{3,})$", ligne)
+        if not trouve:
+            continue
+        terme, definition = trouve.group(1).strip(), trouve.group(2).strip()
+        source = ""
+        fin = re.search(r"\s*\(([^()]+\.(?:txt|md|pdf))\)\.?$", definition, re.IGNORECASE)
+        if fin:
+            source, definition = fin.group(1), definition[:fin.start()].rstrip()
+        cle = normaliser(terme)
+        if cle and cle not in vus and len(terme.split()) <= 8:
+            vus.add(cle)
+            termes.append({"terme": terme, "definition": definition, "source": source})
+    return sorted(termes, key=lambda t: normaliser(t["terme"]))
+
+
+def chemin_glossaire(cours=None):
+    return GLOSSAIRES / f"{nom_fiche(cours) if cours else 'toutes-mes-notes'}.json"
+
+
+def charger_glossaire(cours=None):
+    """Lit le glossaire d'un cours (ou de toutes les notes). None s'il n'existe pas ou est abîmé."""
+    try:
+        donnees = json.loads(chemin_glossaire(cours).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(donnees, dict) or not isinstance(donnees.get("termes"), list):
+        return None
+    termes = [t for t in donnees["termes"] if isinstance(t, dict) and t.get("terme") and t.get("definition")]
+    return {**donnees, "termes": termes} if termes else None
+
+
+def creer_glossaire(client, afficher=print, date=None):
+    """Génère le glossaire de la portée actuelle avec l'API et l'enregistre. Retourne le glossaire ou None."""
+    portee = f"du cours « {COURS} »" if COURS else "de toutes tes notes"
+    afficher(f"\nJe lis tes notes pour créer le glossaire {portee}...")
+    texte, outils = repondre([{"role": "user", "content": demande_glossaire()}], client, MAX_TOKENS_FICHE)
+    for outil in outils:
+        afficher(f"  [outil] {outil['nom']}({outil['arguments']})")
+    if AUCUNE_NOTE in texte:
+        afficher("\nJe n'ai trouvé aucune note, donc pas de glossaire.")
+        return None
+    termes = lire_glossaire(texte)
+    if not termes:
+        afficher("\nJe n'ai pas réussi à lire le glossaire généré. Réessaie dans un instant.")
+        return None
+    glossaire = {"cours": COURS, "cree": (date or dt.datetime.now()).isoformat(timespec="minutes"), "termes": termes}
+    chemin = chemin_glossaire(COURS)
+    chemin.parent.mkdir(parents=True, exist_ok=True)
+    chemin.write_text(json.dumps(glossaire, ensure_ascii=False, indent=2), encoding="utf-8")
+    afficher(f"\n{pluriel(len(termes), 'terme enregistré')} dans {chemin}.")
+    return glossaire
+
+
+def resume_glossaire(glossaire):
+    termes = [t["terme"] for t in glossaire["termes"]]
+    portee = f"du cours {glossaire['cours']}" if glossaire.get("cours") else "de toutes tes notes"
+    return (f"Glossaire {portee} ({pluriel(len(termes), 'terme')}) :\n\n" + ", ".join(termes)
+            + "\n\nTape 'def <terme>' pour une définition, ou 'glossaire refaire' après avoir ajouté des notes.")
+
+
+def definir(recherche, glossaire):
+    """Cherche un terme : correspondance exacte, puis partielle, puis approchante (faute de frappe)."""
+    cle = normaliser(recherche)
+    if not cle:
+        return "Précise le terme, par exemple : def pointeur"
+    termes = glossaire["termes"]
+    formater = lambda t: f"{t['terme']} : {t['definition']}" + (f" ({t['source']})" if t.get("source") else "")
+    exacts = [t for t in termes if normaliser(t["terme"]) == cle]
+    if exacts:
+        return formater(exacts[0])
+    partiels = [t for t in termes if cle in normaliser(t["terme"]) or normaliser(t["terme"]) in cle.split()]
+    if len(partiels) == 1:
+        return formater(partiels[0])
+    if partiels:
+        return "Plusieurs termes correspondent :\n" + "\n".join(f"- {formater(t)}" for t in partiels[:5])
+    proches = difflib.get_close_matches(cle, [normaliser(t["terme"]) for t in termes], n=1, cutoff=0.75)
+    if proches:
+        terme = next(t for t in termes if normaliser(t["terme"]) == proches[0])
+        return f"Tu voulais dire « {terme['terme']} » ?\n{formater(terme)}"
+    return (f"« {recherche.strip()} » n'est pas dans le glossaire. Pose ta question directement "
+            "pour que NoteBot cherche dans tes notes.")
+
+
+# --------------------------------------------------------------------------
 # Aide : toutes les commandes, regroupées par usage
 # --------------------------------------------------------------------------
 
@@ -1666,6 +1779,8 @@ COMMANDES = [
         ("cartes <sujet>", "révise un paquet de cartes mémoire (créé avec l'API la première fois)", False),
         ("cartes", "liste tes paquets ; 'cartes refaire <sujet>' en génère un nouveau", False),
         ("cherche <mot>", "trouve le texte exact dans tes notes", False),
+        ("glossaire", "termes clés de tes notes (créé avec l'API la première fois)", False),
+        ("def <terme>", "définition d'un terme du glossaire, instantanée", False),
         ("cours <nom>", "limite NoteBot aux notes d'un cours ('cours tous' pour tout reprendre)", False),
         ("cours", "liste tes cours et indique le cours actif", False),
         ("notes", "liste tes fichiers de notes", False),
@@ -1738,6 +1853,28 @@ def main():
                 print("\nErreur de l'API :", erreur)
             except TropDEtapes as erreur:
                 print("\nErreur :", erreur)
+            continue
+        if question.lower() in ("glossaire", "glossaire refaire"):
+            glossaire = None if question.lower() == "glossaire refaire" else charger_glossaire(COURS)
+            if glossaire is None:
+                try:
+                    glossaire = creer_glossaire(conversation.client)
+                except anthropic.APIError as erreur:
+                    print("\nErreur de l'API :", erreur)
+                except TropDEtapes as erreur:
+                    print("\nErreur :", erreur)
+                except OSError as erreur:
+                    print("\nImpossible d'enregistrer le glossaire :", erreur)
+            if glossaire:
+                print("\n" + resume_glossaire(glossaire))
+            continue
+        if question.lower() == "def" or question.lower().startswith("def "):
+            glossaire = charger_glossaire(COURS) or (charger_glossaire() if COURS else None)
+            if glossaire is None:
+                print("\nPas encore de glossaire" + (f" pour le cours {COURS}" if COURS else "")
+                      + ". Crée-le une fois avec 'glossaire' (un appel à l'API), puis 'def' sera gratuit.")
+            else:
+                print("\n" + definir(question[3:], glossaire))
             continue
         if question.lower() == "planning":
             print("\n" + resume_planning(charger_examens(), charger_progres()))

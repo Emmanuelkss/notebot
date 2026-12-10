@@ -42,6 +42,7 @@ NoteBot : Question 1 : ...
 - **Suivi de progression** : chaque quiz est enregistré dans `progres.json`. La commande `progres` montre, pour chaque sujet, ton dernier score, ton meilleur score et ta tendance, avec les sujets les plus faibles en premier et ceux à réviser en priorité.
 - **Fiches de révision** : `fiche <sujet>` rédige une fiche en Markdown à partir de tes notes (l'essentiel, définitions, règles et formules, exemple, pièges, 3 questions pour te tester, sources) et l'enregistre dans `fiches/`.
 - **Révision espacée** : selon ton dernier score à chaque sujet, NoteBot calcule quand refaire un quiz (1 jour sous 60 %, 3 jours sous 80 %, 7 jours sous 100 %, 14 jours à 100 %). Le délai tient compte du niveau du dernier quiz : divisé par 2 en facile, multiplié par 1,5 en difficile (sous 60 %, c'est toujours le lendemain). La commande `revoir` liste les sujets à revoir aujourd'hui, les plus en retard en premier, `quiz revoir` lance directement un quiz sur le premier, et NoteBot te les rappelle à son démarrage.
+- **Glossaire** : `glossaire` demande une seule fois à Claude d'extraire de tes notes 15 à 40 termes clés avec leur définition et leur fichier source, puis l'enregistre dans `glossaires/` (un glossaire par cours). Ensuite, `def <terme>` donne la définition instantanément et sans appel à l'API, même avec une faute de frappe (« Tu voulais dire… ? »). `glossaire refaire` le régénère après l'ajout de notes.
 - **Commandes rapides, sans API** : `notes` liste tes notes (taille, date de modification, nombre de pages des PDF, et PDF illisibles signalés), et `cherche <mot>` trouve un mot dans toutes tes notes. Les deux répondent instantanément et ne coûtent rien.
 - **Suivi de la consommation** : `conso` affiche le nombre d'appels à l'API et de tokens utilisés depuis le lancement (y compris pour les quiz et les fiches). Un résumé s'affiche aussi quand tu quittes. Si tu indiques les prix de ton modèle, NoteBot estime le coût de la séance.
 - **Export de la conversation** : `export` enregistre tes questions et les réponses de NoteBot dans un fichier Markdown (`conversations/AAAA-MM-JJ_HHhMM.md`), sans les détails techniques des outils, pour relire une séance de révision plus tard.
@@ -127,6 +128,7 @@ Variables optionnelles :
 | `NOTEBOT_CONVERSATIONS` | Dossier où sont enregistrées les conversations exportées | `conversations/` à côté du script |
 | `NOTEBOT_PRIX_ENTREE` | Prix des tokens envoyés, en $ par million (pour estimer le coût) | aucun |
 | `NOTEBOT_PRIX_SORTIE` | Prix des tokens générés, en $ par million (pour estimer le coût) | aucun |
+| `NOTEBOT_GLOSSAIRES` | Dossier des glossaires | `glossaires/` à côté du script |
 | `NOTEBOT_EXAMENS` | Fichier des dates d'examen du planning | `examens.json` à côté du script |
 | `NOTEBOT_ERREURS` | Fichier du carnet d'erreurs | `erreurs.json` à côté du script |
 | `NOTEBOT_PROGRES` | Fichier où sont enregistrés les résultats des quiz | `progres.json` à côté du script |
@@ -155,6 +157,8 @@ python script.py
 | `cartes <sujet>` | Révise un paquet de cartes mémoire (créé avec l'API la première fois, gratuit ensuite) |
 | `cartes` / `cartes refaire <sujet>` | Liste tes paquets / régénère un paquet |
 | `cours` / `cours <nom>` / `cours tous` | Liste tes cours / limite NoteBot à un cours / revient à toutes les notes |
+| `glossaire` / `glossaire refaire` | Termes clés de tes notes (créés avec l'API la première fois) / régénère le glossaire |
+| `def <terme>` | Définition d'un terme du glossaire, instantanée et gratuite |
 | `notes` | Liste tes notes, sans appel à l'API |
 | `cherche <mot>` | Recherche rapide du texte exact dans tes notes, sans appel à l'API |
 | `aide` | Liste toutes les commandes, regroupées par usage, en indiquant celles qui utilisent l'API |
@@ -181,6 +185,7 @@ notebot/
 ├── cartes/        # Paquets de cartes mémoire, non versionnés
 ├── conversations/  # Conversations exportées, non versionnées
 ├── activite.json # Jours de révision (pour le bilan), non versionné
+├── glossaires/    # Glossaires par cours, non versionnés
 ├── examens.json  # Dates d'examen du planning, non versionné
 ├── erreurs.json  # Carnet des questions ratées, non versionné
 ├── progres.json  # Résultats de tes quiz, non versionné
@@ -202,7 +207,7 @@ notebot/
 python -m unittest -v
 ```
 
-Les 93 tests couvrent la lecture des notes (sous-dossiers, cours et sécurité compris), la boucle d'agent, les quiz, l'examen blanc (avec une horloge factice), le carnet d'erreurs, le bilan, la méthode Feynman, le planning, la progression, la révision espacée, les fiches, l'export et les cartes mémoire. Ils remplacent l'API par un faux client : ils ne coûtent rien, ne demandent pas de clé et s'exécutent en moins d'une seconde. Sur GitHub, ils tournent automatiquement à chaque push avec Python 3.11, 3.12 et 3.13.
+Les 100 tests couvrent la lecture des notes (sous-dossiers, cours et sécurité compris), la boucle d'agent, les quiz, l'examen blanc (avec une horloge factice), le carnet d'erreurs, le bilan, la méthode Feynman, le planning, le glossaire, la progression, la révision espacée, les fiches, l'export et les cartes mémoire. Ils remplacent l'API par un faux client : ils ne coûtent rien, ne demandent pas de clé et s'exécutent en moins d'une seconde. Sur GitHub, ils tournent automatiquement à chaque push avec Python 3.11, 3.12 et 3.13.
 
 ## Publier tes changements
 

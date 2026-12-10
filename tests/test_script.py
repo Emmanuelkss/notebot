@@ -60,7 +60,7 @@ class FauxClient:
 class AvecDossierTemporaire(unittest.TestCase):
     """Fait pointer tous les dossiers et fichiers de NoteBot vers un dossier temporaire."""
 
-    CHEMINS = ("DOSSIER", "FICHES", "CONVERSATIONS", "CARTES", "PROGRES", "ERREURS", "ACTIVITE", "EXAMENS")
+    CHEMINS = ("DOSSIER", "FICHES", "CONVERSATIONS", "CARTES", "PROGRES", "ERREURS", "ACTIVITE", "EXAMENS", "GLOSSAIRES")
 
     def setUp(self):
         self._tmp = tempfile.TemporaryDirectory()
@@ -74,6 +74,7 @@ class AvecDossierTemporaire(unittest.TestCase):
         s.ERREURS = self.racine / "erreurs.json"
         s.ACTIVITE = self.racine / "activite.json"
         s.EXAMENS = self.racine / "examens.json"
+        s.GLOSSAIRES = self.racine / "glossaires"
         s.DOSSIER.mkdir()
         self._consommation = s.CONSOMMATION
         s.CONSOMMATION = s.Consommation()
@@ -684,6 +685,75 @@ class TestPlanning(AvecDossierTemporaire):
         self.assertEqual(s.charger_examens(), {})
 
 
+class TestGlossaire(AvecDossierTemporaire):
+    TEXTE = ("Voici le glossaire :\n\n"
+             "- **Pointeur** : variable qui contient une adresse mémoire (INF1120/pointeurs.txt).\n"
+             "2. nullptr : valeur d'un pointeur qui ne pointe sur rien (pointeurs.txt)\n"
+             "**AVL** : arbre binaire de recherche équilibré (avl.md)\n"
+             "Arbre AVL : arbre où les hauteurs des sous-arbres diffèrent d'au plus 1\n"
+             "pointeur : doublon à ignorer (pointeurs.txt)\n"
+             "Ceci est une phrase beaucoup trop longue pour être un terme du glossaire : ignorée\n"
+             "Ligne sans deux-points")
+
+    def test_lire_glossaire(self):
+        termes = s.lire_glossaire(self.TEXTE)
+        self.assertEqual([t["terme"] for t in termes], ["Arbre AVL", "AVL", "nullptr", "Pointeur"])
+        pointeur = termes[-1]
+        self.assertEqual((pointeur["definition"], pointeur["source"]),
+                         ("variable qui contient une adresse mémoire", "INF1120/pointeurs.txt"))
+        self.assertEqual(termes[0]["source"], "")
+
+    def test_normaliser(self):
+        self.assertEqual(s.normaliser("  Récursivité  Terminale! "), "recursivite terminale")
+        self.assertEqual(s.normaliser("C++"), "c++")
+
+    def creer(self):
+        client = FauxClient(reponse_api(bloc_texte(self.TEXTE)))
+        return s.creer_glossaire(client, afficher=lambda *a: None), client
+
+    def test_creer_et_recharger(self):
+        glossaire, client = self.creer()
+        self.assertEqual(len(glossaire["termes"]), 4)
+        self.assertIn("de toutes mes notes", client.recus[0][0]["content"])
+        self.assertTrue((s.GLOSSAIRES / "toutes-mes-notes.json").exists())
+        self.assertEqual(s.charger_glossaire(), glossaire)
+        self.assertIsNone(s.charger_glossaire("INF1120"))
+        self.assertIn("4 termes", s.resume_glossaire(glossaire))
+
+    def test_glossaire_par_cours(self):
+        self.note("INF1120/pointeurs.txt", "x")
+        s.changer_cours("INF1120")
+        glossaire, client = self.creer()
+        self.assertIn("du cours « INF1120 »", client.recus[0][0]["content"])
+        self.assertTrue((s.GLOSSAIRES / "inf1120.json").exists())
+        self.assertEqual(glossaire["cours"], "INF1120")
+        self.assertIn("du cours INF1120", s.resume_glossaire(glossaire))
+
+    def test_definir(self):
+        glossaire, _ = self.creer()
+        self.assertEqual(s.definir("POINTEUR", glossaire),
+                         "Pointeur : variable qui contient une adresse mémoire (INF1120/pointeurs.txt)")
+        self.assertEqual(s.definir("nullptr", glossaire), "nullptr : valeur d'un pointeur qui ne pointe sur rien (pointeurs.txt)")
+        self.assertTrue(s.definir("pointuer", glossaire).startswith("Tu voulais dire « Pointeur » ?"))
+        self.assertTrue(s.definir("arbre", glossaire).startswith("Arbre AVL :"))
+        plusieurs = s.definir("avl", glossaire)
+        self.assertTrue(plusieurs.startswith("AVL :"))  # l'exact passe avant les partiels
+        self.assertIn("n'est pas dans le glossaire", s.definir("matrice", glossaire))
+        self.assertIn("Précise", s.definir("  ", glossaire))
+
+    def test_aucune_note_ou_reponse_illisible(self):
+        client = FauxClient(reponse_api(bloc_texte(s.AUCUNE_NOTE)))
+        self.assertIsNone(s.creer_glossaire(client, afficher=lambda *a: None))
+        client = FauxClient(reponse_api(bloc_texte("Désolé, je ne peux pas.")))
+        self.assertIsNone(s.creer_glossaire(client, afficher=lambda *a: None))
+        self.assertFalse(s.GLOSSAIRES.exists())
+
+    def test_fichier_abime(self):
+        s.GLOSSAIRES.mkdir()
+        (s.GLOSSAIRES / "toutes-mes-notes.json").write_text("{abîmé")
+        self.assertIsNone(s.charger_glossaire())
+
+
 class TestBilan(AvecDossierTemporaire):
     AUJOURDHUI = dt.date(2026, 12, 6)  # un dimanche
 
@@ -892,7 +962,7 @@ class TestCartes(AvecDossierTemporaire):
 class TestAide(unittest.TestCase):
     def test_toutes_les_commandes_sont_listees(self):
         aide = s.texte_aide()
-        for commande in ("quiz revoir", "examen [minutes] [sujet]", "erreurs", "bilan", "feynman <notion>", "planning <date> [cours]", "cartes <sujet>", "cours <nom>", "fiche <sujet>", "cherche <mot>", "progres",
+        for commande in ("quiz revoir", "examen [minutes] [sujet]", "erreurs", "bilan", "feynman <notion>", "planning <date> [cours]", "glossaire", "def <terme>", "cartes <sujet>", "cours <nom>", "fiche <sujet>", "cherche <mot>", "progres",
                          "revoir", "conso", "export", "reset", "quitter"):
             self.assertIn(commande, aide)
 
