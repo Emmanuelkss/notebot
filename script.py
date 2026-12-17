@@ -25,6 +25,7 @@ DOSSIER = Path(os.environ.get("NOTEBOT_NOTES", Path(__file__).parent / "notes"))
 FICHES = Path(os.environ.get("NOTEBOT_FICHES", Path(__file__).parent / "fiches")).resolve()
 CONVERSATIONS = Path(os.environ.get("NOTEBOT_CONVERSATIONS", Path(__file__).parent / "conversations")).resolve()
 CARTES = Path(os.environ.get("NOTEBOT_CARTES", Path(__file__).parent / "cartes")).resolve()
+HISTORIQUE = Path(os.environ.get("NOTEBOT_HISTORIQUE", Path(__file__).parent / ".notebot_historique")).resolve()
 GLOSSAIRES = Path(os.environ.get("NOTEBOT_GLOSSAIRES", Path(__file__).parent / "glossaires")).resolve()
 EXAMENS = Path(os.environ.get("NOTEBOT_EXAMENS", Path(__file__).parent / "examens.json")).resolve()
 ACTIVITE = Path(os.environ.get("NOTEBOT_ACTIVITE", Path(__file__).parent / "activite.json")).resolve()
@@ -1813,8 +1814,108 @@ def texte_aide():
     return "\n".join(lignes)
 
 
+# --------------------------------------------------------------------------
+# Saisie confortable : complétion avec Tab et historique avec les flèches
+# --------------------------------------------------------------------------
+
+# Commandes proposées par Tab ; True si la commande attend un argument
+COMMANDES_SAISIE = {
+    "aide": False, "bilan": False, "cartes": True, "cherche": True, "conso": False, "cours": True,
+    "def": True, "erreurs": True, "examen": True, "export": False, "feynman": True, "fiche": True,
+    "glossaire": True, "notes": False, "planning": True, "progres": False, "quiz": True,
+    "quitter": False, "reset": False, "revoir": False,
+}
+TAILLE_HISTORIQUE = 500
+
+
+def termes_glossaire():
+    glossaire = charger_glossaire(COURS) or (charger_glossaire() if COURS else None)
+    return [t["terme"] for t in glossaire["termes"]] if glossaire else []
+
+
+def sujets_paquets():
+    if not CARTES.is_dir():
+        return []
+    return [p["sujet"] for p in (charger_paquet(c) for c in sorted(CARTES.glob("*.json"))) if p]
+
+
+def options_commande(commande):
+    """Ce que Tab propose après une commande."""
+    options = {
+        "quiz": lambda: list(NIVEAUX) + ["revoir"],
+        "cours": lambda: [nom for nom, _ in liste_cours()] + ["tous"],
+        "cartes": lambda: sujets_paquets() + ["refaire"],
+        "def": termes_glossaire,
+        "feynman": termes_glossaire,
+        "fiche": termes_glossaire,
+        "cherche": termes_glossaire,
+        "erreurs": lambda: ["revoir"],
+        "glossaire": lambda: ["refaire"],
+        "planning": lambda: ["annuler"],
+    }.get(commande)
+    try:
+        return options() if options else []
+    except OSError:
+        return []
+
+
+def completions(ligne):
+    """Complétions possibles de la ligne entière (sans tenir compte des majuscules).
+    'qu' -> ['quiz ', 'quitter'] ; 'cours inf' -> ['cours INF1120'] ; 'def arbre' -> ['def Arbre AVL']."""
+    commande, espace, reste = ligne.partition(" ")
+    if not espace:
+        return [c + (" " if argument else "") for c, argument in sorted(COMMANDES_SAISIE.items())
+                if c.startswith(ligne.lower())]
+    commande = commande.lower()
+    debut = normaliser(reste) if reste.strip() else ""
+    resultats = []
+    for option in options_commande(commande):
+        if normaliser(option).startswith(debut) and f"{commande} {option}" not in resultats:
+            resultats.append(f"{commande} {option}")
+    return resultats
+
+
+def activer_saisie():
+    """Active Tab et l'historique si le module readline est disponible (Linux, macOS).
+    Retourne le module, ou None (par exemple sous Windows sans pyreadline3) : NoteBot marche alors sans."""
+    try:
+        import readline
+    except ImportError:
+        return None
+    candidats = []
+
+    def completer(_texte, etat):
+        if etat == 0:
+            candidats[:] = completions(readline.get_line_buffer()[:readline.get_endidx()])
+        return candidats[etat] if etat < len(candidats) else None
+
+    readline.set_completer_delims("")  # on complète la ligne entière : les termes peuvent contenir des espaces
+    readline.set_completer(completer)
+    if "libedit" in (readline.__doc__ or ""):  # readline de macOS
+        readline.parse_and_bind("bind ^I rl_complete")
+    else:
+        readline.parse_and_bind("tab: complete")
+    readline.set_auto_history(False)  # seules les commandes vont dans l'historique, pas les réponses aux quiz
+    readline.set_history_length(TAILLE_HISTORIQUE)
+    try:
+        readline.read_history_file(HISTORIQUE)
+    except OSError:
+        pass
+    return readline
+
+
+def sauver_historique(readline):
+    if readline is None:
+        return
+    try:
+        readline.write_history_file(HISTORIQUE)
+    except OSError:
+        pass
+
+
 def main():
     DOSSIER.mkdir(parents=True, exist_ok=True)
+    saisie = activer_saisie()
     if PdfReader is None and any(f.suffix.lower() == ".pdf" for f in fichiers_notes()):
         print("Attention : tu as des notes en PDF, mais le module pypdf n'est pas installé. "
               "Lance 'pip install pypdf' pour que NoteBot puisse les lire.")
@@ -1840,6 +1941,9 @@ def main():
             question = input(f"\n[{COURS}] Toi : " if COURS else "\nToi : ").strip()
         except (EOFError, KeyboardInterrupt):
             break
+        if saisie and question:
+            saisie.add_history(question)
+            sauver_historique(saisie)
         if question.lower() in ("quitter", "exit", "q"):
             break
         if question.lower() == "feynman" or question.lower().startswith("feynman "):

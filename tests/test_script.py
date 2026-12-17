@@ -60,7 +60,7 @@ class FauxClient:
 class AvecDossierTemporaire(unittest.TestCase):
     """Fait pointer tous les dossiers et fichiers de NoteBot vers un dossier temporaire."""
 
-    CHEMINS = ("DOSSIER", "FICHES", "CONVERSATIONS", "CARTES", "PROGRES", "ERREURS", "ACTIVITE", "EXAMENS", "GLOSSAIRES")
+    CHEMINS = ("DOSSIER", "FICHES", "CONVERSATIONS", "CARTES", "PROGRES", "ERREURS", "ACTIVITE", "EXAMENS", "GLOSSAIRES", "HISTORIQUE")
 
     def setUp(self):
         self._tmp = tempfile.TemporaryDirectory()
@@ -75,6 +75,7 @@ class AvecDossierTemporaire(unittest.TestCase):
         s.ACTIVITE = self.racine / "activite.json"
         s.EXAMENS = self.racine / "examens.json"
         s.GLOSSAIRES = self.racine / "glossaires"
+        s.HISTORIQUE = self.racine / "historique"
         s.DOSSIER.mkdir()
         self._consommation = s.CONSOMMATION
         s.CONSOMMATION = s.Consommation()
@@ -752,6 +753,54 @@ class TestGlossaire(AvecDossierTemporaire):
         s.GLOSSAIRES.mkdir()
         (s.GLOSSAIRES / "toutes-mes-notes.json").write_text("{abîmé")
         self.assertIsNone(s.charger_glossaire())
+
+
+class TestSaisie(AvecDossierTemporaire):
+    def setUp(self):
+        super().setUp()
+        self.note("INF1120/pointeurs.txt", "x")
+        self.note("MAT1600/matrices.md", "x")
+        client = FauxClient(reponse_api(bloc_texte("Arbre AVL : arbre équilibré\nPointeur : une adresse")))
+        s.creer_glossaire(client, afficher=lambda *a: None)
+
+    def test_commandes(self):
+        self.assertEqual(s.completions("qu"), ["quitter", "quiz "])
+        self.assertEqual(s.completions("GLO"), ["glossaire "])
+        self.assertEqual(s.completions("xyz"), [])
+        self.assertIn("bilan", s.completions(""))
+
+    def test_arguments(self):
+        self.assertEqual(s.completions("quiz d"), ["quiz difficile"])
+        self.assertEqual(s.completions("cours inf"), ["cours INF1120"])
+        self.assertEqual(s.completions("cours "), ["cours INF1120", "cours MAT1600", "cours tous"])
+        self.assertEqual(s.completions("def arbre"), ["def Arbre AVL"])  # terme avec une espace
+        self.assertEqual(s.completions("feynman poin"), ["feynman Pointeur"])
+        self.assertEqual(s.completions("erreurs r"), ["erreurs revoir"])
+        self.assertEqual(s.completions("bilan x"), [])
+
+    def test_paquets_de_cartes(self):
+        s.CARTES.mkdir()
+        s.sauver_paquet({"sujet": "Les pointeurs", "cartes": [{"question": "q", "reponse": "r"}]},
+                        s.CARTES / "les-pointeurs.json")
+        self.assertEqual(s.completions("cartes "), ["cartes Les pointeurs", "cartes refaire"])
+
+    @unittest.skipIf(sys.platform == "win32", "readline n'existe pas sous Windows")
+    def test_readline_et_historique(self):
+        readline = s.activer_saisie()
+        if readline is None:
+            self.skipTest("module readline absent")
+        try:
+            readline.clear_history()
+            self.assertEqual(readline.get_completer()("", 0), s.completions("")[0])
+            readline.add_history("quiz AVL")
+            s.sauver_historique(readline)
+            readline.clear_history()
+            readline.read_history_file(s.HISTORIQUE)  # relu comme NoteBot le relira au prochain lancement
+            self.assertEqual(readline.get_history_item(readline.get_current_history_length()), "quiz AVL")
+            s.sauver_historique(None)  # sans readline : rien ne se passe
+        finally:
+            readline.set_completer(None)
+            readline.clear_history()
 
 
 class TestBilan(AvecDossierTemporaire):
