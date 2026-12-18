@@ -58,14 +58,16 @@ class FauxClient:
 
 
 class AvecDossierTemporaire(unittest.TestCase):
-    """Fait pointer tous les dossiers et fichiers de NoteBot vers un dossier temporaire."""
+    """Fait pointer les dossiers et fichiers de NoteBot vers un dossier temporaire et restaure ses réglages après chaque test."""
 
-    CHEMINS = ("DOSSIER", "FICHES", "CONVERSATIONS", "CARTES", "PROGRES", "ERREURS", "ACTIVITE", "EXAMENS", "GLOSSAIRES", "HISTORIQUE")
+    A_RESTAURER = ("DOSSIER", "FICHES", "CONVERSATIONS", "CARTES", "PROGRES", "ERREURS", "ACTIVITE",
+                   "EXAMENS", "GLOSSAIRES", "HISTORIQUE", "REGLAGES",
+                   "QUIZ_QUESTIONS", "EXAMEN_MINUTES", "EXAMEN_QUESTIONS", "NB_CARTES", "NIVEAU_QUIZ")
 
     def setUp(self):
         self._tmp = tempfile.TemporaryDirectory()
         self.racine = Path(self._tmp.name)
-        self._anciens = {nom: getattr(s, nom) for nom in self.CHEMINS}
+        self._anciens = {nom: getattr(s, nom) for nom in self.A_RESTAURER}
         s.DOSSIER = self.racine / "notes"
         s.FICHES = self.racine / "fiches"
         s.CONVERSATIONS = self.racine / "conversations"
@@ -76,6 +78,7 @@ class AvecDossierTemporaire(unittest.TestCase):
         s.EXAMENS = self.racine / "examens.json"
         s.GLOSSAIRES = self.racine / "glossaires"
         s.HISTORIQUE = self.racine / "historique"
+        s.REGLAGES = self.racine / "reglages.json"
         s.DOSSIER.mkdir()
         self._consommation = s.CONSOMMATION
         s.CONSOMMATION = s.Consommation()
@@ -803,6 +806,72 @@ class TestSaisie(AvecDossierTemporaire):
             readline.clear_history()
 
 
+class TestReglages(AvecDossierTemporaire):
+    def test_valeurs_par_defaut(self):
+        self.assertEqual(s.charger_reglages(), s.REGLAGES_DEFAUT)
+        self.assertIn("- quiz : 5 questions par quiz (de 1 à 20)", s.texte_reglages(s.charger_reglages()))
+
+    def test_changer_et_appliquer(self):
+        self.assertEqual(s.changer_reglage("quiz 8"), "C'est noté : 8 questions par quiz.")
+        self.assertEqual(s.changer_reglage("Examen 45"), "C'est noté : 45 minutes pour un examen blanc.")
+        s.changer_reglage("examen-questions 15")
+        s.changer_reglage("cartes 20")
+        s.changer_reglage("niveau difficile")
+        self.assertEqual((s.QUIZ_QUESTIONS, s.EXAMEN_MINUTES, s.EXAMEN_QUESTIONS, s.NB_CARTES), (8, 45, 15, 20))
+        self.assertEqual(s.lire_commande_quiz("AVL"), ("difficile", "AVL"))
+        self.assertEqual(s.lire_commande_examen(""), (45, ""))
+        self.assertIn("8 questions sur tes notes", s.texte_aide())
+        self.assertEqual(json.loads(s.REGLAGES.read_text()),
+                         {"cartes": 20, "examen": 45, "examen-questions": 15, "niveau": "difficile", "quiz": 8})
+
+    def test_valeurs_refusees(self):
+        self.assertIn("entre 1 et 20", s.changer_reglage("quiz 50"))
+        self.assertIn("entre 1 et 20", s.changer_reglage("quiz beaucoup"))
+        self.assertIn("Niveaux possibles", s.changer_reglage("niveau expert"))
+        self.assertIn("oui ou non", s.changer_reglage("retenir-cours peut-être"))
+        self.assertIn("Réglage inconnu", s.changer_reglage("couleur bleu"))
+        self.assertFalse(s.REGLAGES.exists())
+
+    def test_fichier_abime_ou_invalide(self):
+        s.REGLAGES.write_text("{abîmé")
+        self.assertEqual(s.charger_reglages(), s.REGLAGES_DEFAUT)
+        s.REGLAGES.write_text(json.dumps({"quiz": 99, "examen": True, "niveau": "expert", "cartes": 12, "cours": 3}))
+        self.assertEqual(s.charger_reglages(), {**s.REGLAGES_DEFAUT, "cartes": 12})
+
+    def test_defaut_garde_le_cours(self):
+        s.changer_reglage("quiz 8")
+        s.sauver_reglages({**s.charger_reglages(), "cours": "INF1120"})
+        self.assertEqual(s.changer_reglage("defaut"), "Réglages remis par défaut.")
+        self.assertEqual(s.QUIZ_QUESTIONS, 5)
+        self.assertEqual(json.loads(s.REGLAGES.read_text()), {"cours": "INF1120"})
+
+    def test_cours_retenu_entre_les_seances(self):
+        self.note("INF1120/a.txt", "x")
+        s.changer_cours("inf1120")
+        s.memoriser_cours()
+        s.COURS = None  # nouvelle séance
+        self.assertIn("Cours actif : INF1120 (retenu", s.restaurer_cours(s.charger_reglages()))
+        self.assertEqual(s.COURS, "INF1120")
+        s.changer_cours("tous")
+        s.memoriser_cours()
+        s.COURS = None
+        self.assertIsNone(s.restaurer_cours(s.charger_reglages()))
+
+    def test_cours_disparu_ou_non_retenu(self):
+        s.sauver_reglages({**s.REGLAGES_DEFAUT, "cours": "Chimie"})
+        self.assertIn("n'existe plus", s.restaurer_cours(s.charger_reglages()))
+        self.assertIsNone(s.COURS)
+        self.note("INF1120/a.txt", "x")
+        s.changer_reglage("retenir-cours non")
+        s.changer_cours("INF1120")
+        s.memoriser_cours()
+        self.assertIsNone(s.charger_reglages()["cours"])
+
+    def test_completion(self):
+        self.assertEqual(s.completions("regl"), ["reglages "])
+        self.assertEqual(s.completions("reglages ex"), ["reglages examen", "reglages examen-questions"])
+
+
 class TestBilan(AvecDossierTemporaire):
     AUJOURDHUI = dt.date(2026, 12, 6)  # un dimanche
 
@@ -1011,7 +1080,7 @@ class TestCartes(AvecDossierTemporaire):
 class TestAide(unittest.TestCase):
     def test_toutes_les_commandes_sont_listees(self):
         aide = s.texte_aide()
-        for commande in ("quiz revoir", "examen [minutes] [sujet]", "erreurs", "bilan", "feynman <notion>", "planning <date> [cours]", "glossaire", "def <terme>", "cartes <sujet>", "cours <nom>", "fiche <sujet>", "cherche <mot>", "progres",
+        for commande in ("quiz revoir", "examen [minutes] [sujet]", "erreurs", "bilan", "feynman <notion>", "planning <date> [cours]", "glossaire", "def <terme>", "reglages", "cartes <sujet>", "cours <nom>", "fiche <sujet>", "cherche <mot>", "progres",
                          "revoir", "conso", "export", "reset", "quitter"):
             self.assertIn(commande, aide)
 

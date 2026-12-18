@@ -33,9 +33,9 @@ NoteBot : Question 1 : ...
   - `chercher` : trouve un mot ou une expression dans toutes les notes, avec le fichier et le numéro de ligne (ou de page pour un PDF).
 - **Mode quiz** : `quiz [sujet]` pose 5 questions tirées de tes notes, corrige chaque réponse (correct, partiel ou incorrect) et donne ton score à la fin.
 - **Niveaux de difficulté** : `quiz facile <sujet>` pose des questions de définition et corrige avec indulgence, et `quiz difficile <sujet>` demande d'expliquer, de comparer ou d'appliquer, avec une correction plus exigeante. Le niveau est enregistré avec le résultat dans `progres.json`.
-- **Cartes mémoire** : `cartes <sujet>` génère une fois un paquet de 10 cartes (question et réponse, avec le fichier source) à partir de tes notes et l'enregistre dans `cartes/`. Les révisions suivantes ne font aucun appel à l'API : tu vois la question, tu appuies sur Entrée pour la réponse et tu dis si tu la savais. Les cartes les plus souvent ratées reviennent en premier. `cartes` liste tes paquets, et `cartes refaire <sujet>` en génère un nouveau.
+- **Cartes mémoire** : `cartes <sujet>` génère une fois un paquet de 10 cartes par défaut (question et réponse, avec le fichier source) à partir de tes notes et l'enregistre dans `cartes/`. Les révisions suivantes ne font aucun appel à l'API : tu vois la question, tu appuies sur Entrée pour la réponse et tu dis si tu la savais. Les cartes les plus souvent ratées reviennent en premier. `cartes` liste tes paquets, et `cartes refaire <sujet>` en génère un nouveau.
 - **Méthode Feynman** : `feynman <notion>` te demande d'expliquer une notion avec tes propres mots, sur plusieurs lignes. Claude compare ton explication à tes notes et te donne une note sur 10, ce qui est juste, ce qui manque ou est faux, et une explication corrigée. La note est enregistrée dans ta progression, et sous 7/10 la notion va dans ton carnet d'erreurs.
-- **Examen blanc** : `examen` pose 10 questions de plus en plus difficiles (3 faciles, 4 normales, 3 difficiles) en 20 minutes, sans correction pendant l'examen. Tout est corrigé à la fin en un seul appel, avec un bilan : note, temps utilisé et score par niveau. Les questions restées sans réponse quand le temps est écoulé comptent comme incorrectes. `examen 30 AVL` donne 30 minutes sur les AVL. Le résultat est enregistré dans ta progression.
+- **Examen blanc** : `examen` pose par défaut 10 questions de plus en plus difficiles (3 faciles, 4 normales, 3 difficiles) en 20 minutes, sans correction pendant l'examen. Tout est corrigé à la fin en un seul appel, avec un bilan : note, temps utilisé et score par niveau. Les questions restées sans réponse quand le temps est écoulé comptent comme incorrectes. `examen 30 AVL` donne 30 minutes sur les AVL. Le résultat est enregistré dans ta progression.
 - **Carnet d'erreurs** : chaque question ratée (ou à moitié réussie) en quiz ou en examen blanc est notée dans `erreurs.json` avec sa correction. `erreurs` montre le carnet par sujet, et `erreurs revoir` te repose ces questions comme des cartes mémoire, sans appel à l'API. Une erreur sort du carnet quand tu la sais 2 fois de suite.
 - **Planning d'examen** : `planning 15/12 INF1120` enregistre la date de l'examen et propose un plan jour par jour jusqu'à la veille. Les notes jamais testées passent en premier, puis celles avec les scores les plus faibles, et la veille est réservée à un examen blanc et au carnet d'erreurs. Le plan se recalcule avec tes derniers résultats, sans appel à l'API. `planning` montre ce qu'il y a à faire aujourd'hui pour chaque examen, et NoteBot rappelle au démarrage les examens des 14 prochains jours.
 - **Bilan et série de jours** : NoteBot note chaque jour où tu révises (questions, quiz, examens, cartes, carnet d'erreurs) dans `activite.json`. `bilan` affiche ta série de jours d'affilée et ta meilleure série, les 7 derniers jours en un coup d'œil, ce que tu as fait cette semaine avec ton score moyen, et ce qui reste à faire. La série en cours est aussi rappelée au démarrage.
@@ -43,6 +43,7 @@ NoteBot : Question 1 : ...
 - **Fiches de révision** : `fiche <sujet>` rédige une fiche en Markdown à partir de tes notes (l'essentiel, définitions, règles et formules, exemple, pièges, 3 questions pour te tester, sources) et l'enregistre dans `fiches/`.
 - **Révision espacée** : selon ton dernier score à chaque sujet, NoteBot calcule quand refaire un quiz (1 jour sous 60 %, 3 jours sous 80 %, 7 jours sous 100 %, 14 jours à 100 %). Le délai tient compte du niveau du dernier quiz : divisé par 2 en facile, multiplié par 1,5 en difficile (sous 60 %, c'est toujours le lendemain). La commande `revoir` liste les sujets à revoir aujourd'hui, les plus en retard en premier, `quiz revoir` lance directement un quiz sur le premier, et NoteBot te les rappelle à son démarrage.
 - **Glossaire** : `glossaire` demande une seule fois à Claude d'extraire de tes notes 15 à 40 termes clés avec leur définition et leur fichier source, puis l'enregistre dans `glossaires/` (un glossaire par cours). Ensuite, `def <terme>` donne la définition instantanément et sans appel à l'API, même avec une faute de frappe (« Tu voulais dire… ? »). `glossaire refaire` le régénère après l'ajout de notes.
+- **Réglages enregistrés** : `reglages` affiche tes préférences, et `reglages <nom> <valeur>` les change : nombre de questions par quiz (`reglages quiz 8`), durée et nombre de questions de l'examen blanc, nombre de cartes par paquet, niveau des quiz lancés sans niveau. NoteBot retient aussi ton cours actif d'une séance à l'autre (désactivable avec `reglages retenir-cours non`). Tout est gardé dans `reglages.json`, et `reglages defaut` remet tout comme au départ.
 - **Saisie confortable** : la touche Tab complète les commandes et leurs arguments (niveaux de quiz, cours, paquets de cartes, termes du glossaire, même avec des espaces). Les flèches haut et bas rappellent tes commandes précédentes, gardées d'une séance à l'autre dans `.notebot_historique`. Les réponses aux quiz n'y sont pas enregistrées. Fonctionne sous Linux et macOS ; sous Windows, installe `pyreadline3` pour en profiter (sans lui, NoteBot marche normalement).
 - **Commandes rapides, sans API** : `notes` liste tes notes (taille, date de modification, nombre de pages des PDF, et PDF illisibles signalés), et `cherche <mot>` trouve un mot dans toutes tes notes. Les deux répondent instantanément et ne coûtent rien.
 - **Suivi de la consommation** : `conso` affiche le nombre d'appels à l'API et de tokens utilisés depuis le lancement (y compris pour les quiz et les fiches). Un résumé s'affiche aussi quand tu quittes. Si tu indiques les prix de ton modèle, NoteBot estime le coût de la séance.
@@ -129,6 +130,7 @@ Variables optionnelles :
 | `NOTEBOT_CONVERSATIONS` | Dossier où sont enregistrées les conversations exportées | `conversations/` à côté du script |
 | `NOTEBOT_PRIX_ENTREE` | Prix des tokens envoyés, en $ par million (pour estimer le coût) | aucun |
 | `NOTEBOT_PRIX_SORTIE` | Prix des tokens générés, en $ par million (pour estimer le coût) | aucun |
+| `NOTEBOT_REGLAGES` | Fichier des réglages (commande `reglages`) | `reglages.json` à côté du script |
 | `NOTEBOT_HISTORIQUE` | Fichier de l'historique des commandes (flèches haut et bas) | `.notebot_historique` à côté du script |
 | `NOTEBOT_GLOSSAIRES` | Dossier des glossaires | `glossaires/` à côté du script |
 | `NOTEBOT_EXAMENS` | Fichier des dates d'examen du planning | `examens.json` à côté du script |
@@ -149,7 +151,7 @@ python script.py
 | Commande | Effet |
 |---|---|
 | *(ta question)* | NoteBot consulte tes notes et répond |
-| `quiz` ou `quiz <sujet>` | Quiz de 5 questions corrigées, avec score (`stop` pour arrêter) |
+| `quiz` ou `quiz <sujet>` | Quiz de 5 questions corrigées (modifiable avec `reglages quiz`), avec score (`stop` pour arrêter) |
 | `quiz facile <sujet>` / `quiz difficile <sujet>` | Même quiz, en plus simple ou en plus exigeant |
 | `feynman <notion>` | Explique une notion avec tes mots ; Claude la compare à tes notes et te note sur 10 |
 | `examen [minutes] [sujet]` | Examen blanc chronométré de 10 questions, corrigé à la fin (`stop` pour abandonner) |
@@ -169,6 +171,7 @@ python script.py
 | `bilan` | Ta série de jours de révision, tes 7 derniers jours et le résumé de ta semaine |
 | `revoir` | Liste les sujets à revoir aujourd'hui (révision espacée) |
 | `conso` | Affiche les appels et les tokens utilisés pendant la séance |
+| `reglages` / `reglages <nom> <valeur>` | Affiche / change tes réglages (questions par quiz, durée d'examen, niveau, cours retenu...) |
 | `export` | Enregistre la conversation dans `conversations/` |
 | `reset` | Efface la conversation et recommence |
 | `quitter`, `exit` ou `q` | Ferme NoteBot |
@@ -188,6 +191,7 @@ notebot/
 ├── conversations/  # Conversations exportées, non versionnées
 ├── activite.json # Jours de révision (pour le bilan), non versionné
 ├── glossaires/    # Glossaires par cours, non versionnés
+├── reglages.json  # Tes réglages, non versionné
 ├── examens.json  # Dates d'examen du planning, non versionné
 ├── erreurs.json  # Carnet des questions ratées, non versionné
 ├── progres.json  # Résultats de tes quiz, non versionné
@@ -209,7 +213,7 @@ notebot/
 python -m unittest -v
 ```
 
-Les 104 tests couvrent la lecture des notes (sous-dossiers, cours et sécurité compris), la boucle d'agent, les quiz, l'examen blanc (avec une horloge factice), le carnet d'erreurs, le bilan, la méthode Feynman, le planning, le glossaire, la complétion avec Tab, la progression, la révision espacée, les fiches, l'export et les cartes mémoire. Ils remplacent l'API par un faux client : ils ne coûtent rien, ne demandent pas de clé et s'exécutent en moins d'une seconde. Sur GitHub, ils tournent automatiquement à chaque push avec Python 3.11, 3.12 et 3.13.
+Les 112 tests couvrent la lecture des notes (sous-dossiers, cours et sécurité compris), la boucle d'agent, les quiz, l'examen blanc (avec une horloge factice), le carnet d'erreurs, le bilan, la méthode Feynman, le planning, le glossaire, la complétion avec Tab, les réglages, la progression, la révision espacée, les fiches, l'export et les cartes mémoire. Ils remplacent l'API par un faux client : ils ne coûtent rien, ne demandent pas de clé et s'exécutent en moins d'une seconde. Sur GitHub, ils tournent automatiquement à chaque push avec Python 3.11, 3.12 et 3.13.
 
 ## Publier tes changements
 

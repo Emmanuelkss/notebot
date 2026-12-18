@@ -25,6 +25,7 @@ DOSSIER = Path(os.environ.get("NOTEBOT_NOTES", Path(__file__).parent / "notes"))
 FICHES = Path(os.environ.get("NOTEBOT_FICHES", Path(__file__).parent / "fiches")).resolve()
 CONVERSATIONS = Path(os.environ.get("NOTEBOT_CONVERSATIONS", Path(__file__).parent / "conversations")).resolve()
 CARTES = Path(os.environ.get("NOTEBOT_CARTES", Path(__file__).parent / "cartes")).resolve()
+REGLAGES = Path(os.environ.get("NOTEBOT_REGLAGES", Path(__file__).parent / "reglages.json")).resolve()
 HISTORIQUE = Path(os.environ.get("NOTEBOT_HISTORIQUE", Path(__file__).parent / ".notebot_historique")).resolve()
 GLOSSAIRES = Path(os.environ.get("NOTEBOT_GLOSSAIRES", Path(__file__).parent / "glossaires")).resolve()
 EXAMENS = Path(os.environ.get("NOTEBOT_EXAMENS", Path(__file__).parent / "examens.json")).resolve()
@@ -524,6 +525,7 @@ NIVEAUX = {
     },
 }
 NIVEAU_PAR_DEFAUT = "normal"
+NIVEAU_QUIZ = NIVEAU_PAR_DEFAUT  # niveau d'un quiz lancé sans niveau ; modifiable avec 'reglages niveau'
 
 
 def lire_commande_quiz(arguments):
@@ -531,7 +533,7 @@ def lire_commande_quiz(arguments):
     premier, _, reste = arguments.strip().partition(" ")
     if premier.lower() in NIVEAUX:
         return premier.lower(), reste.strip()
-    return NIVEAU_PAR_DEFAUT, arguments.strip()
+    return NIVEAU_QUIZ, arguments.strip()
 
 
 def demande_question(numero, total, sujet, niveau=NIVEAU_PAR_DEFAUT):
@@ -1039,7 +1041,7 @@ def creer_paquet(sujet, client, afficher=print, dossier=None, date=None):
     """Génère un paquet de cartes avec l'API et l'enregistre. Retourne le paquet, ou None
     si les notes ne couvrent pas le sujet ou si aucune carte n'a pu être lue."""
     afficher(f"\nJe consulte tes notes pour créer des cartes sur « {sujet} »...")
-    texte, outils = repondre([{"role": "user", "content": demande_cartes(sujet)}], client, MAX_TOKENS_FICHE)
+    texte, outils = repondre([{"role": "user", "content": demande_cartes(sujet, NB_CARTES)}], client, MAX_TOKENS_FICHE)
     for outil in outils:
         afficher(f"  [outil] {outil['nom']}({outil['arguments']})")
     if AUCUNE_NOTE in texte:
@@ -1767,8 +1769,9 @@ def definir(recherche, glossaire):
 # Aide : toutes les commandes, regroupées par usage
 # --------------------------------------------------------------------------
 
-# (groupe, [(commande, description, appelle l'API ?)])
-COMMANDES = [
+def commandes():
+    """(groupe, [(commande, description, appelle l'API ?)]), avec les valeurs des réglages actuels."""
+    return [
     ("Réviser", [
         ("<ta question>", "NoteBot répond à partir de tes notes", True),
         ("quiz [sujet]", f"{QUIZ_QUESTIONS} questions sur tes notes, corrigées une par une ('stop' pour arrêter)", True),
@@ -1798,20 +1801,142 @@ COMMANDES = [
         ("export", "enregistre la conversation dans conversations/", False),
         ("reset", "efface la conversation pour repartir de zéro", False),
         ("aide", "affiche cette liste", False),
+        ("reglages", "nombre de questions, durée d'examen, niveau, cours retenu...", False),
         ("quitter", "ferme NoteBot (aussi 'q' ou 'exit')", False),
     ]),
-]
+    ]
 
 
 def texte_aide():
-    largeur = max(len(commande) for _, liste in COMMANDES for commande, _, _ in liste)
+    liste_commandes = commandes()
+    largeur = max(len(commande) for _, liste in liste_commandes for commande, _, _ in liste)
     lignes = ["Commandes de NoteBot :"]
-    for groupe, liste in COMMANDES:
+    for groupe, liste in liste_commandes:
         lignes += ["", groupe]
         for commande, description, api in liste:
             lignes.append(f"  {commande.ljust(largeur)}  {'*' if api else ' '} {description}")
     lignes += ["", "* utilise l'API (voir 'conso'). Les autres commandes sont gratuites et instantanées."]
     return "\n".join(lignes)
+
+
+# --------------------------------------------------------------------------
+# Réglages : préférences gardées d'une séance à l'autre dans reglages.json
+# --------------------------------------------------------------------------
+
+# nom -> (variable du module, description, minimum, maximum) ; les bornes ne valent que pour les nombres
+REGLAGES_NOMBRES = {
+    "quiz": ("QUIZ_QUESTIONS", "questions par quiz", 1, 20),
+    "examen": ("EXAMEN_MINUTES", "minutes pour un examen blanc", 5, 180),
+    "examen-questions": ("EXAMEN_QUESTIONS", "questions par examen blanc", 3, 30),
+    "cartes": ("NB_CARTES", "cartes par nouveau paquet", 3, 30),
+}
+REGLAGES_DEFAUT = {"quiz": 5, "examen": 20, "examen-questions": 10, "cartes": 10,
+                   "niveau": NIVEAU_PAR_DEFAUT, "retenir-cours": True, "cours": None}
+OUI, NON = ("oui", "o", "on", "vrai", "1"), ("non", "n", "off", "faux", "0")
+
+
+def charger_reglages(fichier=None):
+    """Réglages enregistrés, complétés par les valeurs par défaut. Les valeurs invalides sont ignorées."""
+    reglages = dict(REGLAGES_DEFAUT)
+    try:
+        donnees = json.loads((fichier or REGLAGES).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return reglages
+    if not isinstance(donnees, dict):
+        return reglages
+    for nom, (_, _, minimum, maximum) in REGLAGES_NOMBRES.items():
+        valeur = donnees.get(nom)
+        if isinstance(valeur, int) and not isinstance(valeur, bool) and minimum <= valeur <= maximum:
+            reglages[nom] = valeur
+    if donnees.get("niveau") in NIVEAUX:
+        reglages["niveau"] = donnees["niveau"]
+    if isinstance(donnees.get("retenir-cours"), bool):
+        reglages["retenir-cours"] = donnees["retenir-cours"]
+    if isinstance(donnees.get("cours"), str) and donnees["cours"]:
+        reglages["cours"] = donnees["cours"]
+    return reglages
+
+
+def sauver_reglages(reglages, fichier=None):
+    fichier = fichier or REGLAGES
+    a_garder = {nom: valeur for nom, valeur in reglages.items() if valeur != REGLAGES_DEFAUT.get(nom)}
+    fichier.parent.mkdir(parents=True, exist_ok=True)
+    fichier.write_text(json.dumps(a_garder, ensure_ascii=False, indent=2, sort_keys=True), encoding="utf-8")
+
+
+def appliquer_reglages(reglages):
+    """Met les réglages dans les variables du module utilisées par les commandes."""
+    global NIVEAU_QUIZ
+    for nom, (variable, *_) in REGLAGES_NOMBRES.items():
+        globals()[variable] = reglages[nom]
+    NIVEAU_QUIZ = reglages["niveau"]
+
+
+def restaurer_cours(reglages):
+    """Au démarrage, réactive le cours de la dernière séance s'il existe encore. Retourne un message ou None."""
+    global COURS
+    if not reglages["retenir-cours"] or not reglages["cours"]:
+        return None
+    trouve = trouver_cours(reglages["cours"])
+    if trouve is None:
+        return f"Le cours « {reglages['cours']} » de ta dernière séance n'existe plus : NoteBot utilise toutes tes notes."
+    COURS = trouve
+    return f"Cours actif : {COURS} (retenu de ta dernière séance ; 'cours tous' pour toutes tes notes)."
+
+
+def memoriser_cours(fichier=None):
+    """Enregistre le cours actif pour la prochaine séance, si ce réglage est activé."""
+    reglages = charger_reglages(fichier)
+    if reglages["retenir-cours"] and reglages["cours"] != COURS:
+        reglages["cours"] = COURS
+        sauver_reglages(reglages, fichier)
+
+
+def texte_reglages(reglages):
+    lignes = ["Tes réglages :", ""]
+    for nom, (_, description, minimum, maximum) in REGLAGES_NOMBRES.items():
+        lignes.append(f"- {nom} : {reglages[nom]} {description} (de {minimum} à {maximum})")
+    lignes.append(f"- niveau : {reglages['niveau']}, niveau d'un quiz lancé sans niveau ({', '.join(NIVEAUX)})")
+    lignes.append(f"- retenir-cours : {'oui' if reglages['retenir-cours'] else 'non'}, "
+                  "réactiver le cours actif à la prochaine séance")
+    lignes += ["", "Pour changer : reglages <nom> <valeur>, par exemple 'reglages quiz 8' ou 'reglages niveau difficile'.",
+               "'reglages defaut' remet tout comme au départ."]
+    return "\n".join(lignes)
+
+
+def changer_reglage(arguments, fichier=None):
+    """'quiz 8', 'niveau difficile', 'retenir-cours non' ou 'defaut'. Enregistre, applique et retourne le message."""
+    nom, _, valeur = arguments.strip().lower().partition(" ")
+    valeur = valeur.strip()
+    reglages = charger_reglages(fichier)
+    if nom in ("defaut", "défaut"):
+        reglages = {**REGLAGES_DEFAUT, "cours": reglages["cours"]}
+        message = "Réglages remis par défaut."
+    elif nom in REGLAGES_NOMBRES:
+        _, description, minimum, maximum = REGLAGES_NOMBRES[nom]
+        if not valeur.isdigit() or not minimum <= int(valeur) <= maximum:
+            return f"Donne un nombre entre {minimum} et {maximum}, par exemple : reglages {nom} {minimum + 2}"
+        reglages[nom] = int(valeur)
+        message = f"C'est noté : {valeur} {description}."
+    elif nom == "niveau":
+        if valeur not in NIVEAUX:
+            return f"Niveaux possibles : {', '.join(NIVEAUX)}."
+        reglages["niveau"] = valeur
+        message = f"C'est noté : les quiz sans niveau précisé seront de niveau {valeur}."
+    elif nom == "retenir-cours":
+        if valeur not in OUI + NON:
+            return "Réponds par oui ou non, par exemple : reglages retenir-cours non"
+        reglages["retenir-cours"] = valeur in OUI
+        if not reglages["retenir-cours"]:
+            reglages["cours"] = None
+        message = ("C'est noté : NoteBot retiendra ton cours actif." if reglages["retenir-cours"]
+                   else "C'est noté : chaque séance commencera avec toutes tes notes.")
+    else:
+        noms = ", ".join(list(REGLAGES_NOMBRES) + ["niveau", "retenir-cours"])
+        return f"Réglage inconnu. Réglages possibles : {noms}."
+    sauver_reglages(reglages, fichier)
+    appliquer_reglages(reglages)
+    return message
 
 
 # --------------------------------------------------------------------------
@@ -1823,7 +1948,7 @@ COMMANDES_SAISIE = {
     "aide": False, "bilan": False, "cartes": True, "cherche": True, "conso": False, "cours": True,
     "def": True, "erreurs": True, "examen": True, "export": False, "feynman": True, "fiche": True,
     "glossaire": True, "notes": False, "planning": True, "progres": False, "quiz": True,
-    "quitter": False, "reset": False, "revoir": False,
+    "quitter": False, "reglages": True, "reset": False, "revoir": False,
 }
 TAILLE_HISTORIQUE = 500
 
@@ -1852,6 +1977,7 @@ def options_commande(commande):
         "erreurs": lambda: ["revoir"],
         "glossaire": lambda: ["refaire"],
         "planning": lambda: ["annuler"],
+        "reglages": lambda: list(REGLAGES_NOMBRES) + ["niveau", "retenir-cours", "defaut"],
     }.get(commande)
     try:
         return options() if options else []
@@ -1916,12 +2042,17 @@ def sauver_historique(readline):
 def main():
     DOSSIER.mkdir(parents=True, exist_ok=True)
     saisie = activer_saisie()
+    reglages = charger_reglages()
+    appliquer_reglages(reglages)
     if PdfReader is None and any(f.suffix.lower() == ".pdf" for f in fichiers_notes()):
         print("Attention : tu as des notes en PDF, mais le module pypdf n'est pas installé. "
               "Lance 'pip install pypdf' pour que NoteBot puisse les lire.")
     conversation = Conversation(anthropic.Anthropic())
     print("NoteBot prêt ! Pose ta question sur tes notes, ou tape 'aide' pour voir toutes les commandes "
           "(quiz, fiche, revoir...). 'quitter' pour sortir.")
+    message_cours = restaurer_cours(reglages)
+    if message_cours:
+        print(message_cours)
     for cours, date in examens_a_venir(charger_examens()):
         restant = (date - dt.date.today()).days
         if restant <= RAPPEL_JOURS:
@@ -2010,6 +2141,19 @@ def main():
             continue
         if question.lower().startswith("cours "):
             print("\n" + changer_cours(question[6:]))
+            try:
+                memoriser_cours()
+            except OSError:
+                pass  # le cours ne sera simplement pas retenu
+            continue
+        if question.lower() == "reglages" or question.lower() == "réglages":
+            print("\n" + texte_reglages(charger_reglages()))
+            continue
+        if question.lower().startswith(("reglages ", "réglages ")):
+            try:
+                print("\n" + changer_reglage(question.split(" ", 1)[1]))
+            except OSError as erreur:
+                print("\nImpossible d'enregistrer le réglage :", erreur)
             continue
         if question.lower() in ("aide", "help", "?"):
             print("\n" + texte_aide())
@@ -2091,7 +2235,7 @@ def main():
         if question.lower() == "examen" or question.lower().startswith("examen "):
             minutes, sujet = lire_commande_examen(question[6:])
             try:
-                verdicts = lancer_examen(conversation, sujet, minutes=minutes)
+                verdicts = lancer_examen(conversation, sujet, nombre=EXAMEN_QUESTIONS, minutes=minutes)
             except anthropic.APIError as erreur:
                 print("\nErreur de l'API :", erreur)
                 continue
@@ -2118,7 +2262,7 @@ def main():
                 print(f"\nSujet le plus en retard : {sujet}."
                       + (f" Encore {reste} autre{'s' if reste > 1 else ''} à revoir après." if reste else ""))
             try:
-                verdicts = lancer_quiz(conversation, sujet, niveau=niveau)
+                verdicts = lancer_quiz(conversation, sujet, nombre=QUIZ_QUESTIONS, niveau=niveau)
             except anthropic.APIError as erreur:
                 print("\nErreur de l'API :", erreur)
                 continue
