@@ -872,6 +872,85 @@ class TestReglages(AvecDossierTemporaire):
         self.assertEqual(s.completions("reglages ex"), ["reglages examen", "reglages examen-questions"])
 
 
+class TestCouverture(AvecDossierTemporaire):
+    def setUp(self):
+        super().setUp()
+        self.note("INF1120/pointeurs.txt", "Les pointeurs")
+        self.note("INF1120/avl.md", "Les AVL")
+        self.note("INF1120/tri.md", "Le tri")
+
+    def test_notes_lues_retenues_par_la_conversation(self):
+        client = FauxClient(
+            reponse_api(bloc_outil("lire_fichier", {"nom": "pointeurs.txt"}, "a"),
+                        bloc_outil("lire_fichier", {"nom": "../secret.txt"}, "b"), stop="tool_use"),
+            reponse_api(bloc_outil("lire_fichier", {"nom": "INF1120/pointeurs.txt"}), stop="tool_use"),
+            reponse_api(bloc_texte("ok")),
+            reponse_api(bloc_outil("lire_fichier", {"nom": "INF1120/avl.md"}), stop="tool_use"),
+            reponse_api(bloc_texte("ok")),
+        )
+        conversation = s.Conversation(client)
+        conversation.envoyer("Question 1")
+        repere = len(conversation.notes_lues)
+        conversation.envoyer("Question 2")
+        self.assertEqual(conversation.notes_lues, ["INF1120/pointeurs.txt", "INF1120/pointeurs.txt", "INF1120/avl.md"])
+        self.assertEqual(conversation.notes_depuis(0), ["INF1120/pointeurs.txt", "INF1120/avl.md"])
+        self.assertEqual(conversation.notes_depuis(repere), ["INF1120/avl.md"])
+
+    def test_resoudre_note(self):
+        self.assertEqual(s.resoudre_note("avl.md"), "INF1120/avl.md")
+        self.assertEqual(s.resoudre_note("INF1120/tri.md"), "INF1120/tri.md")
+        self.assertIsNone(s.resoudre_note("absent.md"))
+        self.assertIsNone(s.resoudre_note("../avl.md"))
+        self.assertIsNone(s.resoudre_note(""))
+
+    def test_un_quiz_compte_pour_les_notes_qu_il_a_utilisees(self):
+        # « C++ » ne ressemble pas à « pointeurs », mais le quiz a lu pointeurs.txt
+        s.enregistrer_quiz("C++", ["correct", "incorrect"], notes=["INF1120/pointeurs.txt"])
+        historique = s.charger_progres()
+        self.assertEqual(historique[0]["notes"], ["INF1120/pointeurs.txt"])
+        notes = {n.name: n for n in s.fichiers_notes()}
+        self.assertEqual(s.dernier_score(notes["pointeurs.txt"], historique), 50)
+        self.assertIsNone(s.dernier_score(notes["avl.md"], historique))
+
+    def test_un_resultat_avec_notes_ne_compte_pas_par_son_nom(self):
+        s.enregistrer_quiz("avl", ["correct"], notes=["INF1120/tri.md"])
+        notes = {n.name: n for n in s.fichiers_notes()}
+        historique = s.charger_progres()
+        self.assertIsNone(s.dernier_score(notes["avl.md"], historique))
+        self.assertEqual(s.dernier_score(notes["tri.md"], historique), 100)
+
+    def test_texte_couverture(self):
+        aujourdhui = dt.date(2026, 12, 20)
+        s.enregistrer_quiz("x", ["correct", "incorrect"], date=dt.datetime(2026, 12, 18, 9), notes=["INF1120/tri.md"])
+        s.enregistrer_quiz("x", ["correct"], date=dt.datetime(2026, 12, 20, 9), notes=["INF1120/tri.md"])
+        s.enregistrer_quiz("pointeurs", ["incorrect", "partiel"], date=dt.datetime(2026, 12, 19, 9))  # ancien format
+        texte = s.texte_couverture(s.charger_progres(), aujourdhui)
+        self.assertIn("Couverture de tes notes : 2/3 testées (67 %)", texte)
+        lignes = texte.splitlines()
+        self.assertEqual(lignes[2:5], ["- INF1120/avl.md : jamais testée",
+                                       "- INF1120/pointeurs.txt : 25 % (hier, 1 test)",
+                                       "- INF1120/tri.md : 100 % (aujourd'hui, 2 tests)"])
+        self.assertIn("Commence par INF1120/avl.md → 'quiz avl'", texte)
+
+    def test_tout_teste_et_cours_actif(self):
+        for nom in ("pointeurs", "avl", "tri"):
+            s.enregistrer_quiz(nom, ["correct"] if nom != "avl" else ["partiel"])
+        self.note("MAT1600/matrices.md", "x")
+        s.changer_cours("INF1120")
+        texte = s.texte_couverture(s.charger_progres())
+        self.assertIn("du cours INF1120 : 3/3 testées (100 %)", texte)
+        self.assertNotIn("matrices", texte)
+        self.assertIn("La plus faible : INF1120/avl.md", texte)
+        s.changer_cours("MAT1600")
+        self.assertIn("0/1 testées", s.texte_couverture([]))
+
+    def test_planning_utilise_les_notes_lues(self):
+        s.enregistrer_quiz("C++", ["incorrect"], notes=["INF1120/pointeurs.txt"])
+        plan = s.plan_revision("INF1120", dt.date.today() + dt.timedelta(days=4), s.charger_progres())
+        self.assertIn("pointeurs.txt", plan[2][1][0])  # après les deux notes jamais testées
+        self.assertIn("dernier score 0 %", plan[2][1][0])
+
+
 class TestBilan(AvecDossierTemporaire):
     AUJOURDHUI = dt.date(2026, 12, 6)  # un dimanche
 
@@ -1080,7 +1159,7 @@ class TestCartes(AvecDossierTemporaire):
 class TestAide(unittest.TestCase):
     def test_toutes_les_commandes_sont_listees(self):
         aide = s.texte_aide()
-        for commande in ("quiz revoir", "examen [minutes] [sujet]", "erreurs", "bilan", "feynman <notion>", "planning <date> [cours]", "glossaire", "def <terme>", "reglages", "cartes <sujet>", "cours <nom>", "fiche <sujet>", "cherche <mot>", "progres",
+        for commande in ("quiz revoir", "examen [minutes] [sujet]", "erreurs", "bilan", "feynman <notion>", "planning <date> [cours]", "glossaire", "def <terme>", "reglages", "couverture", "cartes <sujet>", "cours <nom>", "fiche <sujet>", "cherche <mot>", "progres",
                          "revoir", "conso", "export", "reset", "quitter"):
             self.assertIn(commande, aide)
 

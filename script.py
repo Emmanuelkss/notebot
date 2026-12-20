@@ -198,6 +198,19 @@ def lister_fichiers():
     return f"Aucune note disponible dans le cours « {COURS} »." if COURS else "Aucune note disponible."
 
 
+def resoudre_note(nom):
+    """Nom canonique ('INF1120/pointeurs.txt') de la note que lire_fichier ouvrirait pour `nom`, ou None."""
+    if not nom.strip():
+        return None
+    chemin = (DOSSIER / nom).resolve()
+    if chemin.is_file() and note_autorisee(chemin):
+        return nom_note(chemin)
+    if "/" in nom or "\\" in nom:
+        return None
+    homonymes = [f for f in fichiers_notes() if f.name.lower() == Path(nom).name.lower()]
+    return nom_note(homonymes[0].resolve()) if len(homonymes) == 1 else None
+
+
 def lire_fichier(nom):
     chemin = (DOSSIER / nom).resolve()
     if not note_autorisee(chemin, limiter_au_cours=False):
@@ -411,6 +424,7 @@ class Conversation:
         self.client = client
         self.messages = []
         self.verrou = threading.Lock()
+        self.notes_lues = []  # notes ouvertes avec lire_fichier, dans l'ordre (pour la couverture)
 
     def envoyer(self, question):
         with self.verrou:
@@ -418,10 +432,20 @@ class Conversation:
             debut = len(self.messages)
             self.messages.append({"role": "user", "content": question})
             try:
-                return repondre(self.messages, self.client)
+                texte, outils = repondre(self.messages, self.client)
             except Exception:
                 del self.messages[debut:]
                 raise
+            for outil in outils:
+                if outil["nom"] == "lire_fichier":
+                    nom = resoudre_note(str(outil["arguments"].get("nom", "")))
+                    if nom:
+                        self.notes_lues.append(nom)
+            return texte, outils
+
+    def notes_depuis(self, repere):
+        """Notes lues depuis `repere` (une valeur de len(notes_lues)), sans doublon, dans l'ordre."""
+        return list(dict.fromkeys(self.notes_lues[repere:]))
 
     def echanges(self):
         """Retourne la conversation sous forme de [(message de l'étudiant, réponse finale de NoteBot)]."""
@@ -596,7 +620,7 @@ def lancer_quiz(conversation, sujet="", nombre=QUIZ_QUESTIONS, demander=input, a
     """
     verdicts = []
     titre_niveau = "" if niveau == NIVEAU_PAR_DEFAUT else f" (niveau {niveau})"
-    afficher(f"\nQuiz de {nombre} questions{f' sur « {sujet} »' if sujet else ''}{titre_niveau}. "
+    afficher(f"\nQuiz de {pluriel(nombre, 'question')}{f' sur « {sujet} »' if sujet else ''}{titre_niveau}. "
              "Tape 'stop' pour arrêter.")
     for numero in range(1, nombre + 1):
         question, _ = conversation.envoyer(demande_question(numero, nombre, sujet, niveau))
@@ -689,7 +713,7 @@ def lancer_examen(conversation, sujet="", nombre=EXAMEN_QUESTIONS, minutes=EXAME
     questions restantes comptent comme non répondues (incorrectes). 'stop' abandonne l'examen.
     Retourne la liste des verdicts (vide si l'examen est abandonné avant la fin)."""
     demander = demander or input
-    afficher(f"\nExamen blanc : {nombre} questions{f' sur « {sujet} »' if sujet else ''}, {minutes} min. "
+    afficher(f"\nExamen blanc : {pluriel(nombre, 'question')}{f' sur « {sujet} »' if sujet else ''}, {minutes} min. "
              "Les questions deviennent de plus en plus difficiles et la correction arrive à la fin. "
              "Tape 'stop' pour abandonner.")
     debut = horloge()
@@ -773,26 +797,30 @@ def charger_progres(fichier=None):
             and isinstance(d["total"], int) and d["total"] > 0]
 
 
-def enregistrer_quiz(sujet, verdicts, fichier=None, date=None, niveau=NIVEAU_PAR_DEFAUT):
+def enregistrer_quiz(sujet, verdicts, fichier=None, date=None, niveau=NIVEAU_PAR_DEFAUT, notes=None):
     """Ajoute le résultat d'un quiz à l'historique. Un quiz sans réponse notée n'est pas gardé.
     Retourne True si le résultat a été enregistré."""
     points, total = points_quiz(verdicts)
-    return enregistrer_resultat(sujet, points, total, fichier, date, niveau)
+    return enregistrer_resultat(sujet, points, total, fichier, date, niveau, notes)
 
 
-def enregistrer_resultat(sujet, points, total, fichier=None, date=None, niveau=NIVEAU_PAR_DEFAUT):
-    """Ajoute un résultat (points sur total) à l'historique de progression."""
+def enregistrer_resultat(sujet, points, total, fichier=None, date=None, niveau=NIVEAU_PAR_DEFAUT, notes=None):
+    """Ajoute un résultat (points sur total) à l'historique de progression.
+    `notes` : les fichiers de notes utilisés pendant le quiz, pour la couverture."""
     fichier = fichier or PROGRES
     if not total:
         return False
     historique = charger_progres(fichier)
-    historique.append({
+    resultat = {
         "date": (date or dt.datetime.now()).isoformat(timespec="minutes"),
         "sujet": sujet.strip() or SUJET_GENERAL,
         "points": points,
         "total": total,
         "niveau": niveau,
-    })
+    }
+    if notes:
+        resultat["notes"] = list(notes)
+    historique.append(resultat)
     fichier.parent.mkdir(parents=True, exist_ok=True)
     fichier.write_text(json.dumps(historique, ensure_ascii=False, indent=2), encoding="utf-8")
     return True
@@ -1272,6 +1300,7 @@ def lancer_feynman(conversation, notion, demander=None, afficher=print):
     if explication is None:
         afficher("\nExplication annulée.")
         return None
+    repere = len(conversation.notes_lues)
     texte, outils = conversation.envoyer(demande_feynman(notion, explication))
     for outil in outils:
         afficher(f"  [outil] {outil['nom']}({outil['arguments']})")
@@ -1281,7 +1310,7 @@ def lancer_feynman(conversation, notion, demander=None, afficher=print):
         afficher("\n(Je n'ai pas trouvé de note sur 10 dans la réponse : rien n'est enregistré.)")
         return None
     try:
-        enregistrer_resultat(notion, note, 10, niveau="feynman")
+        enregistrer_resultat(notion, note, 10, niveau="feynman", notes=conversation.notes_depuis(repere))
     except OSError as erreur:
         afficher(f"\nImpossible d'enregistrer le résultat : {erreur}")
     noter_activite("explications")
@@ -1539,16 +1568,28 @@ def notes_du_cours(cours):
         COURS = ancien
 
 
-def dernier_score(note, historique):
-    """Dernier score (en %) d'un sujet de quiz qui correspond au nom de la note, ou None si jamais testé.
-    'pointeurs.txt' correspond aux sujets « pointeurs », « les pointeurs », etc."""
+def quiz_de_la_note(note, historique):
+    """Résultats qui portent sur une note : ceux qui l'ont utilisée (champ « notes »), ou, pour les
+    anciens résultats sans ce champ, ceux dont le sujet ressemble à son nom ('pointeurs.txt' et
+    « les pointeurs »). Dans l'ordre chronologique."""
     nom = note.stem.lower().replace("_", " ").replace("-", " ")
-    score = None
-    for quiz in historique:  # dans l'ordre chronologique : le dernier gagne
+    chemin = nom_note(note) if note.is_absolute() and note.is_relative_to(DOSSIER) else note.as_posix()
+    resultats = []
+    for quiz in historique:
+        if "notes" in quiz:
+            if chemin in quiz["notes"]:
+                resultats.append(quiz)
+            continue
         sujet = quiz["sujet"].strip().lower()
         if sujet and sujet != SUJET_GENERAL and (sujet in nom or nom in sujet):
-            score = round(100 * quiz["points"] / quiz["total"])
-    return score
+            resultats.append(quiz)
+    return resultats
+
+
+def dernier_score(note, historique):
+    """Dernier score (en %) obtenu sur une note, ou None si elle n'a jamais été testée."""
+    resultats = quiz_de_la_note(note, historique)
+    return round(100 * resultats[-1]["points"] / resultats[-1]["total"]) if resultats else None
 
 
 def plan_revision(cours, date_examen, historique, aujourdhui=None):
@@ -1766,6 +1807,43 @@ def definir(recherche, glossaire):
 
 
 # --------------------------------------------------------------------------
+# Couverture : quelles notes ont été testées, et avec quel score
+# --------------------------------------------------------------------------
+
+def texte_couverture(historique, aujourdhui=None):
+    """Pour chaque note du cours actif (ou de tout le dossier) : jamais testée, ou date et score du dernier test."""
+    aujourdhui = aujourdhui or dt.date.today()
+    notes = fichiers_notes()
+    if not notes:
+        return "Aucune note à couvrir" + (f" dans le cours « {COURS} »." if COURS else ".")
+    lignes_notes = []
+    for note in notes:
+        resultats = quiz_de_la_note(note, historique)
+        if not resultats:
+            lignes_notes.append((0, -1, note, f"- {nom_note(note)} : jamais testée"))
+            continue
+        dernier = resultats[-1]
+        score = round(100 * dernier["points"] / dernier["total"])
+        try:
+            jours = (aujourdhui - dt.datetime.fromisoformat(dernier["date"]).date()).days
+            quand = "aujourd'hui" if jours == 0 else ("hier" if jours == 1 else f"il y a {jours} jours")
+        except (KeyError, TypeError, ValueError):
+            quand = "date inconnue"
+        lignes_notes.append((1, score, note, f"- {nom_note(note)} : {score} % ({quand}, {pluriel(len(resultats), 'test')})"))
+    lignes_notes.sort(key=lambda x: (x[0], x[1]))  # jamais testées, puis les scores les plus faibles (tri stable)
+
+    testees = sum(1 for deja, *_ in lignes_notes if deja)
+    portee = f" du cours {COURS}" if COURS else ""
+    lignes = [f"Couverture de tes notes{portee} : {testees}/{len(notes)} testées "
+              f"({round(100 * testees / len(notes))} %)", ""]
+    lignes += [texte for *_, texte in lignes_notes]
+    deja, _, premiere, _ = lignes_notes[0]
+    conseil = "La plus faible :" if deja else "Commence par"
+    lignes += ["", f"{conseil} {nom_note(premiere)} → 'quiz {premiere.stem}' ou 'feynman {premiere.stem}'."]
+    return "\n".join(lignes)
+
+
+# --------------------------------------------------------------------------
 # Aide : toutes les commandes, regroupées par usage
 # --------------------------------------------------------------------------
 
@@ -1774,11 +1852,11 @@ def commandes():
     return [
     ("Réviser", [
         ("<ta question>", "NoteBot répond à partir de tes notes", True),
-        ("quiz [sujet]", f"{QUIZ_QUESTIONS} questions sur tes notes, corrigées une par une ('stop' pour arrêter)", True),
+        ("quiz [sujet]", f"{pluriel(QUIZ_QUESTIONS, 'question')} sur tes notes, corrigées une par une ('stop' pour arrêter)", True),
         ("quiz difficile [sujet]", "questions plus exigeantes (ou 'quiz facile' pour plus simple)", True),
         ("quiz revoir", "quiz sur le sujet le plus en retard dans ta révision", True),
         ("feynman <notion>", "explique une notion avec tes mots, Claude te note sur 10", True),
-        ("examen [minutes] [sujet]", f"examen blanc : {EXAMEN_QUESTIONS} questions chronométrées, corrigées à la fin", True),
+        ("examen [minutes] [sujet]", f"examen blanc : {pluriel(EXAMEN_QUESTIONS, 'question')} chronométrées, corrigées à la fin", True),
         ("fiche <sujet>", "génère une fiche de révision dans fiches/", True),
         ("cartes <sujet>", "révise un paquet de cartes mémoire (créé avec l'API la première fois)", False),
         ("cartes", "liste tes paquets ; 'cartes refaire <sujet>' en génère un nouveau", False),
@@ -1794,6 +1872,7 @@ def commandes():
         ("erreurs", "ton carnet des questions ratées ; 'erreurs revoir' pour les réviser", False),
         ("revoir", "les sujets à réviser aujourd'hui (révision espacée)", False),
         ("bilan", "ta série de jours de révision et le résumé de ta semaine", False),
+        ("couverture", "les notes déjà testées, leur score, et celles jamais travaillées", False),
         ("planning <date> [cours]", "plan de révision jour par jour jusqu'à un examen ; 'planning' pour aujourd'hui", False),
     ]),
     ("Gérer la séance", [
@@ -1945,7 +2024,7 @@ def changer_reglage(arguments, fichier=None):
 
 # Commandes proposées par Tab ; True si la commande attend un argument
 COMMANDES_SAISIE = {
-    "aide": False, "bilan": False, "cartes": True, "cherche": True, "conso": False, "cours": True,
+    "aide": False, "bilan": False, "couverture": False, "cartes": True, "cherche": True, "conso": False, "cours": True,
     "def": True, "erreurs": True, "examen": True, "export": False, "feynman": True, "fiche": True,
     "glossaire": True, "notes": False, "planning": True, "progres": False, "quiz": True,
     "quitter": False, "reglages": True, "reset": False, "revoir": False,
@@ -2124,6 +2203,9 @@ def main():
             except OSError as erreur:
                 print("\nImpossible d'enregistrer le planning :", erreur)
             continue
+        if question.lower() == "couverture":
+            print("\n" + texte_couverture(charger_progres()))
+            continue
         if question.lower() == "bilan":
             print("\n" + texte_bilan(charger_activite(), charger_progres(), charger_carnet()))
             continue
@@ -2234,6 +2316,7 @@ def main():
             continue
         if question.lower() == "examen" or question.lower().startswith("examen "):
             minutes, sujet = lire_commande_examen(question[6:])
+            repere = len(conversation.notes_lues)
             try:
                 verdicts = lancer_examen(conversation, sujet, nombre=EXAMEN_QUESTIONS, minutes=minutes)
             except anthropic.APIError as erreur:
@@ -2245,7 +2328,8 @@ def main():
             try:
                 if verdicts:
                     noter_activite("examen")
-                if verdicts and enregistrer_quiz(sujet or COURS or "", verdicts, niveau="examen"):
+                if verdicts and enregistrer_quiz(sujet or COURS or "", verdicts, niveau="examen",
+                                                 notes=conversation.notes_depuis(repere)):
                     print("Résultat enregistré. Tape 'progres' pour voir ton évolution.")
             except OSError as erreur:
                 print("\nImpossible d'enregistrer le résultat de l'examen :", erreur)
@@ -2261,6 +2345,7 @@ def main():
                 reste = len(a_revoir) - 1
                 print(f"\nSujet le plus en retard : {sujet}."
                       + (f" Encore {reste} autre{'s' if reste > 1 else ''} à revoir après." if reste else ""))
+            repere = len(conversation.notes_lues)
             try:
                 verdicts = lancer_quiz(conversation, sujet, nombre=QUIZ_QUESTIONS, niveau=niveau)
             except anthropic.APIError as erreur:
@@ -2272,7 +2357,8 @@ def main():
             if verdicts:
                 noter_activite("quiz")
             try:
-                if enregistrer_quiz(sujet or COURS or "", verdicts, niveau=niveau):
+                if enregistrer_quiz(sujet or COURS or "", verdicts, niveau=niveau,
+                                    notes=conversation.notes_depuis(repere)):
                     print("Résultat enregistré. Tape 'progres' pour voir ton évolution.")
             except OSError as erreur:
                 print("\nImpossible d'enregistrer le résultat du quiz :", erreur)
