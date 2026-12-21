@@ -217,7 +217,7 @@ notebot/
 python -m unittest -v
 ```
 
-Les 126 tests couvrent la lecture des notes (Word et PowerPoint,sous-dossiers, cours et sécurité compris), la boucle d'agent, les quiz, l'examen blanc (avec une horloge factice), le carnet d'erreurs, le bilan, la méthode Feynman, le planning, le glossaire, la complétion avec Tab, les réglages, la couverture des notes, la progression, la révision espacée, les fiches, l'export et les cartes mémoire. Ils remplacent l'API par un faux client : ils ne coûtent rien, ne demandent pas de clé et s'exécutent en moins d'une seconde. Sur GitHub, ils tournent automatiquement à chaque push avec Python 3.11, 3.12 et 3.13.
+Les 126 tests couvrent la lecture des notes (Word et PowerPoint, sous-dossiers, cours et sécurité compris), la boucle d'agent, les quiz, l'examen blanc (avec une horloge factice), le carnet d'erreurs, le bilan, la méthode Feynman, le planning, le glossaire, la complétion avec Tab, les réglages, la couverture des notes, la progression, la révision espacée, les fiches, l'export et les cartes mémoire. Ils remplacent l'API par un faux client : ils ne coûtent rien, ne demandent pas de clé et s'exécutent en moins d'une seconde. Sur GitHub, ils tournent automatiquement à chaque push avec Python 3.11, 3.12 et 3.13.
 
 ## Publier tes changements
 
