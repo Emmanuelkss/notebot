@@ -7,6 +7,8 @@ import re
 import threading
 import time
 import unicodedata
+import xml.etree.ElementTree as ET
+import zipfile
 from pathlib import Path
 
 import anthropic
@@ -38,7 +40,8 @@ MAX_TOKENS_FICHE = 4096
 MAX_QUESTIONS = 20
 MAX_CARACTERES = 20000
 MAX_RESULTATS = 50
-EXTENSIONS = {".txt", ".md", ".pdf"}
+EXTENSIONS = {".txt", ".md", ".pdf", ".docx", ".pptx"}
+MAX_OCTETS_XML = 50 * 1024 ** 2  # taille maximale d'une partie XML décompressée d'un .docx ou .pptx
 QUIZ_QUESTIONS = 5
 EXAMEN_QUESTIONS = 10
 EXAMEN_MINUTES = 20
@@ -65,13 +68,14 @@ def systeme():
 OUTILS = [
     {
         "name": "lister_fichiers",
-        "description": "Liste les fichiers de notes disponibles (.txt, .md et .pdf), sous-dossiers compris. "
+        "description": "Liste les fichiers de notes disponibles (.txt, .md, .pdf, .docx et .pptx), sous-dossiers compris. "
                        "Les notes rangées dans un sous-dossier apparaissent avec leur chemin, ex. 'INF1120/pointeurs.txt'.",
         "input_schema": {"type": "object", "properties": {}},
     },
     {
         "name": "lire_fichier",
-        "description": "Retourne le contenu complet d'un fichier de notes. Pour un PDF, le texte est découpé avec des marqueurs [Page N].",
+        "description": "Retourne le contenu complet d'un fichier de notes. Pour un PDF, le texte est découpé avec des marqueurs [Page N] ; "
+                       "pour une présentation .pptx, avec des marqueurs [Diapo N].",
         "input_schema": {
             "type": "object",
             "properties": {"nom": {"type": "string", "description": "Nom du fichier tel que donné par lister_fichiers, ex. 'pointeurs.txt' ou 'INF1120/chapitre2.pdf'"}},
@@ -144,51 +148,166 @@ def fichiers_notes():
 # Lecture des notes : texte brut ou PDF (avec cache, car extraire un PDF est lent)
 # --------------------------------------------------------------------------
 
-_cache_pdf = {}  # chemin -> (date de modification, [texte de chaque page])
+_cache_documents = {}  # chemin -> (date de modification, texte extrait ou ErreurLecture)
+
+
+def en_cache(chemin, extraire):
+    """Appelle `extraire(chemin)` et garde le résultat tant que le fichier n'est pas modifié,
+    pour que `chercher` reste rapide. Les échecs sont gardés aussi : un fichier abîmé n'est pas relu
+    à chaque recherche."""
+    date = chemin.stat().st_mtime
+    garde = _cache_documents.get(chemin)
+    if garde is None or garde[0] != date:
+        try:
+            resultat = extraire(chemin)
+        except ErreurLecture as erreur:
+            resultat = erreur
+        except Exception as erreur:  # les fichiers abîmés lèvent des erreurs variées
+            resultat = ErreurLecture(f"impossible de lire '{chemin.name}' ({erreur}).")
+        garde = _cache_documents[chemin] = (date, resultat)
+    if isinstance(garde[1], ErreurLecture):
+        raise garde[1]
+    return garde[1]
+
+
+def _extraire_pdf(chemin):
+    lecteur = PdfReader(chemin)
+    if lecteur.is_encrypted and not lecteur.decrypt(""):
+        raise ErreurLecture(f"'{chemin.name}' est protégé par un mot de passe.")
+    return [(page.extract_text() or "").strip() for page in lecteur.pages]
 
 
 def pages_pdf(chemin):
-    """Retourne la liste du texte de chaque page d'un PDF. Le résultat est mis en cache
-    tant que le fichier n'est pas modifié, pour que `chercher` reste rapide."""
+    """Retourne la liste du texte de chaque page d'un PDF."""
     if PdfReader is None:
         raise ErreurLecture("lire les PDF demande le module pypdf. Installe-le avec : pip install pypdf")
-    date = chemin.stat().st_mtime
-    en_cache = _cache_pdf.get(chemin)
-    if en_cache is None or en_cache[0] != date:
+    return en_cache(chemin, _extraire_pdf)
+
+
+# Espaces de noms XML d'Office (Word : w, PowerPoint : a pour le texte, p pour les diapositives)
+W = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
+A = "{http://schemas.openxmlformats.org/drawingml/2006/main}"
+P = "{http://schemas.openxmlformats.org/presentationml/2006/main}"
+R = "{http://schemas.openxmlformats.org/officeDocument/2006/relationships}"
+REL = "{http://schemas.openxmlformats.org/package/2006/relationships}"
+
+
+def _xml_office(archive, nom, chemin):
+    """Lit une partie XML d'un fichier Office (une archive ZIP), en refusant les parties démesurées."""
+    infos = archive.getinfo(nom)
+    if infos.file_size > MAX_OCTETS_XML:
+        raise ErreurLecture(f"'{chemin.name}' est trop volumineux pour être lu.")
+    return ET.fromstring(archive.read(nom))
+
+
+def _ouvrir_office(chemin, type_fichier):
+    try:
+        return zipfile.ZipFile(chemin)
+    except zipfile.BadZipFile:
+        raise ErreurLecture(f"'{chemin.name}' n'est pas un fichier {type_fichier} valide. "
+                            "Les anciens formats .doc et .ppt ne sont pas pris en charge : enregistre-le "
+                            "en .docx ou .pptx.") from None
+
+
+def _extraire_docx(chemin):
+    """Texte d'un document Word : un paragraphe par ligne, tableaux compris."""
+    with _ouvrir_office(chemin, "Word") as archive:
         try:
-            lecteur = PdfReader(chemin)
-            if lecteur.is_encrypted and not lecteur.decrypt(""):
-                raise ErreurLecture(f"'{chemin.name}' est protégé par un mot de passe.")
-            resultat = [(page.extract_text() or "").strip() for page in lecteur.pages]
-        except ErreurLecture as erreur:
-            resultat = erreur
-        except Exception as erreur:  # pypdf lève des erreurs variées sur les PDF abîmés
-            resultat = ErreurLecture(f"impossible de lire '{chemin.name}' ({erreur}).")
-        # On garde aussi les échecs en cache pour ne pas relire un PDF abîmé à chaque recherche
-        en_cache = _cache_pdf[chemin] = (date, resultat)
-    if isinstance(en_cache[1], ErreurLecture):
-        raise en_cache[1]
-    return en_cache[1]
+            racine = _xml_office(archive, "word/document.xml", chemin)
+        except KeyError:
+            raise ErreurLecture(f"'{chemin.name}' n'est pas un fichier Word valide.") from None
+    paragraphes = []
+    for paragraphe in racine.iter(f"{W}p"):
+        morceaux = []
+        for element in paragraphe.iter():
+            if element.tag == f"{W}t":
+                morceaux.append(element.text or "")
+            elif element.tag == f"{W}tab":
+                morceaux.append("\t")
+            elif element.tag in (f"{W}br", f"{W}cr"):
+                morceaux.append("\n")
+        paragraphes.append("".join(morceaux).rstrip())
+    return "\n".join(paragraphes).strip()
+
+
+def _extraire_pptx(chemin):
+    """Texte de chaque diapositive d'une présentation PowerPoint, dans l'ordre des diapositives."""
+    with _ouvrir_office(chemin, "PowerPoint") as archive:
+        diapos = _ordre_diapos(archive, chemin)
+        if not diapos:
+            raise ErreurLecture(f"'{chemin.name}' ne contient aucune diapositive.")
+        textes = []
+        for nom in diapos:
+            racine = _xml_office(archive, nom, chemin)
+            lignes = ["".join(t.text or "" for t in p.iter(f"{A}t")).strip() for p in racine.iter(f"{A}p")]
+            textes.append("\n".join(ligne for ligne in lignes if ligne))
+    return textes
+
+
+def _ordre_diapos(archive, chemin):
+    """Noms des diapositives dans l'ordre de la présentation (lu dans presentation.xml).
+    Si cet ordre est illisible, on se rabat sur les numéros des fichiers slide1.xml, slide2.xml..."""
+    noms = set(archive.namelist())
+    try:
+        presentation = _xml_office(archive, "ppt/presentation.xml", chemin)
+        liens = _xml_office(archive, "ppt/_rels/presentation.xml.rels", chemin)
+        cibles = {lien.get("Id"): lien.get("Target", "") for lien in liens.iter(f"{REL}Relationship")}
+        ordre = []
+        for diapo in presentation.iter(f"{P}sldId"):
+            cible = cibles.get(diapo.get(f"{R}id"), "").lstrip("/")
+            nom = cible if cible.startswith("ppt/") else f"ppt/{cible}"
+            if nom in noms:
+                ordre.append(nom)
+        if ordre:
+            return ordre
+    except (KeyError, ET.ParseError):
+        pass
+    numerotees = []
+    for nom in noms:
+        trouve = re.fullmatch(r"ppt/slides/slide(\d+)\.xml", nom)
+        if trouve:
+            numerotees.append((int(trouve.group(1)), nom))
+    return [nom for _, nom in sorted(numerotees)]
+
+
+def diapos_pptx(chemin):
+    return en_cache(chemin, _extraire_pptx)
+
+
+def texte_docx(chemin):
+    return en_cache(chemin, _extraire_docx)
+
+
+# Pour les notes découpées en morceaux : extension -> (mot pour un morceau, fonction de lecture)
+DECOUPAGES = {".pdf": ("page", pages_pdf), ".pptx": ("diapo", diapos_pptx)}
 
 
 def sections(chemin):
-    """Découpe une note en sections : une par page pour un PDF, une seule sinon.
-    Retourne une liste de (numéro de page ou None, texte)."""
-    if chemin.suffix.lower() == ".pdf":
-        return list(enumerate(pages_pdf(chemin), start=1))
+    """Découpe une note en sections : une par page pour un PDF, une par diapositive pour un .pptx,
+    une seule sinon. Retourne une liste de (étiquette comme 'page 3' ou 'diapo 2', ou None ; texte)."""
+    extension = chemin.suffix.lower()
+    if extension in DECOUPAGES:
+        mot, lire = DECOUPAGES[extension]
+        return [(f"{mot} {numero}", texte) for numero, texte in enumerate(lire(chemin), start=1)]
+    if extension == ".docx":
+        return [(None, texte_docx(chemin))]
     return [(None, chemin.read_text(encoding="utf-8", errors="replace"))]
 
 
 def texte_note(chemin):
     morceaux = sections(chemin)
-    if chemin.suffix.lower() != ".pdf":
-        return morceaux[0][1]
+    extension = chemin.suffix.lower()
     if not any(texte for _, texte in morceaux):
-        raise ErreurLecture(
-            f"aucun texte trouvé dans '{chemin.name}'. C'est sans doute un PDF numérisé (des images) : "
-            "il faudrait d'abord le passer dans un logiciel de reconnaissance de texte (OCR)."
-        )
-    return "\n\n".join(f"[Page {page}]\n{texte}" for page, texte in morceaux)
+        if extension == ".pdf":
+            raise ErreurLecture(
+                f"aucun texte trouvé dans '{chemin.name}'. C'est sans doute un PDF numérisé (des images) : "
+                "il faudrait d'abord le passer dans un logiciel de reconnaissance de texte (OCR)."
+            )
+        if extension in (".pptx", ".docx"):
+            raise ErreurLecture(f"aucun texte trouvé dans '{chemin.name}' : il ne contient peut-être que des images.")
+    if extension not in DECOUPAGES:
+        return morceaux[0][1]
+    return "\n\n".join(f"[{etiquette.capitalize()}]\n{texte}" for etiquette, texte in morceaux)
 
 
 def lister_fichiers():
@@ -250,7 +369,7 @@ def chercher(texte):
         for page, contenu in morceaux:
             for numero, ligne in enumerate(contenu.splitlines(), start=1):
                 if cible in ligne.lower():
-                    position = f"page {page}" if page else str(numero)
+                    position = page or str(numero)
                     resultats.append(f"{nom_note(fichier)}:{position}: {ligne.strip()}")
                     if len(resultats) >= MAX_RESULTATS:
                         return "\n".join(resultats) + f"\n[... limité aux {MAX_RESULTATS} premiers résultats]"
@@ -272,23 +391,28 @@ def taille_lisible(octets):
 
 
 def resume_notes():
-    """Liste les notes avec leur taille, leur date de modification et, pour un PDF, son nombre de pages."""
+    """Liste les notes avec leur taille, leur date de modification et, pour un PDF ou un .pptx,
+    son nombre de pages ou de diapositives."""
     fichiers = fichiers_notes()
     if not fichiers:
-        return f"Aucune note pour l'instant. Ajoute des fichiers .txt, .md ou .pdf dans : {dossier_actif()}"
+        return f"Aucune note pour l'instant. Ajoute des fichiers .txt, .md, .pdf, .docx ou .pptx dans : {dossier_actif()}"
     lignes = [f"{len(fichiers)} note{'s' if len(fichiers) > 1 else ''} dans {dossier_actif()} :", ""]
     for chemin in fichiers:
         infos = chemin.stat()
         details = [taille_lisible(infos.st_size),
                    f"modifié le {dt.datetime.fromtimestamp(infos.st_mtime):%d/%m/%Y}"]
-        if chemin.suffix.lower() == ".pdf":
-            try:
-                pages = pages_pdf(chemin)
-                details.insert(0, f"{len(pages)} page{'s' if len(pages) > 1 else ''}")
+        extension = chemin.suffix.lower()
+        try:
+            if extension in DECOUPAGES:
+                mot, lire = DECOUPAGES[extension]
+                pages = lire(chemin)
+                details.insert(0, pluriel(len(pages), mot))
                 if not any(pages):
-                    details.append("aucun texte (PDF numérisé ?)")
-            except ErreurLecture as erreur:
-                details.append(f"illisible : {erreur}")
+                    details.append("aucun texte (PDF numérisé ?)" if extension == ".pdf" else "aucun texte (images ?)")
+            elif extension == ".docx" and not texte_docx(chemin):
+                details.append("aucun texte (images ?)")
+        except ErreurLecture as erreur:
+            details.append(f"illisible : {erreur}")
         lignes.append(f"- {nom_note(chemin)} ({', '.join(details)})")
     return "\n".join(lignes)
 
@@ -1728,7 +1852,7 @@ def lire_glossaire(texte):
             continue
         terme, definition = trouve.group(1).strip(), trouve.group(2).strip()
         source = ""
-        fin = re.search(r"\s*\(([^()]+\.(?:txt|md|pdf))\)\.?$", definition, re.IGNORECASE)
+        fin = re.search(r"\s*\(([^()]+\.(?:txt|md|pdf|docx|pptx))\)\.?$", definition, re.IGNORECASE)
         if fin:
             source, definition = fin.group(1), definition[:fin.start()].rstrip()
         cle = normaliser(terme)

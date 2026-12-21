@@ -12,6 +12,7 @@ import sys
 import tempfile
 import types
 import unittest
+import zipfile
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
@@ -949,6 +950,107 @@ class TestCouverture(AvecDossierTemporaire):
         plan = s.plan_revision("INF1120", dt.date.today() + dt.timedelta(days=4), s.charger_progres())
         self.assertIn("pointeurs.txt", plan[2][1][0])  # après les deux notes jamais testées
         self.assertIn("dernier score 0 %", plan[2][1][0])
+
+
+W_NS = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+A_NS = "http://schemas.openxmlformats.org/drawingml/2006/main"
+P_NS = "http://schemas.openxmlformats.org/presentationml/2006/main"
+R_NS = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+
+
+def creer_docx(chemin, paragraphes):
+    """Petit fichier Word : chaque paragraphe est une liste de morceaux ('\t' pour une tabulation)."""
+    corps = ""
+    for morceaux in paragraphes:
+        corps += "<w:p>" + "".join("<w:r><w:tab/></w:r>" if m == "\t" else f"<w:r><w:t>{m}</w:t></w:r>"
+                                   for m in morceaux) + "</w:p>"
+    with zipfile.ZipFile(chemin, "w") as archive:
+        archive.writestr("word/document.xml", f'<w:document xmlns:w="{W_NS}"><w:body>{corps}</w:body></w:document>')
+
+
+def creer_pptx(chemin, diapos, ordre=None):
+    """Petite présentation : `diapos` est une liste de listes de paragraphes, rangées dans slide1.xml,
+    slide2.xml... ; `ordre` donne l'ordre de présentation (numéros de fichiers), par défaut le même."""
+    with zipfile.ZipFile(chemin, "w") as archive:
+        for numero, paragraphes in enumerate(diapos, start=1):
+            texte = "".join(f"<a:p><a:r><a:t>{p}</a:t></a:r></a:p>" for p in paragraphes)
+            archive.writestr(f"ppt/slides/slide{numero}.xml",
+                             f'<p:sld xmlns:p="{P_NS}" xmlns:a="{A_NS}"><p:cSld><p:spTree><p:sp><p:txBody>'
+                             f'{texte}</p:txBody></p:sp></p:spTree></p:cSld></p:sld>')
+        ordre = ordre or list(range(1, len(diapos) + 1))
+        ids = "".join(f'<p:sldId id="{255 + i}" r:id="rId{n}"/>' for i, n in enumerate(ordre, start=1))
+        archive.writestr("ppt/presentation.xml",
+                         f'<p:presentation xmlns:p="{P_NS}" xmlns:r="{R_NS}"><p:sldIdLst>{ids}</p:sldIdLst></p:presentation>')
+        liens = "".join(f'<Relationship Id="rId{n}" Target="slides/slide{n}.xml"/>' for n in range(1, len(diapos) + 1))
+        archive.writestr("ppt/_rels/presentation.xml.rels",
+                         f'<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">{liens}</Relationships>')
+
+
+def lire(nom):
+    """Lit une note comme Claude le fait, avec l'outil : les erreurs de lecture deviennent un message."""
+    return s.executer_outil("lire_fichier", {"nom": nom})
+
+
+class TestFormatsOffice(AvecDossierTemporaire):
+    def test_docx(self):
+        creer_docx(s.DOSSIER / "cours.docx", [["Les ", "pointeurs"], ["Après delete :", "\t", "nullptr"], []])
+        self.assertIn("cours.docx", s.lister_fichiers())
+        self.assertEqual(s.lire_fichier("cours.docx"), "Les pointeurs\nAprès delete :\tnullptr")
+        self.assertEqual(s.chercher("nullptr"), "cours.docx:2: Après delete :\tnullptr")
+
+    def test_pptx_dans_l_ordre_de_la_presentation(self):
+        # slide2.xml est présentée en premier
+        creer_pptx(s.DOSSIER / "chap1.pptx", [["Introduction"], ["Plan du cours", "Les AVL"], ["Rotations AVL"]],
+                   ordre=[2, 1, 3])
+        texte = s.lire_fichier("chap1.pptx")
+        self.assertEqual(texte, "[Diapo 1]\nPlan du cours\nLes AVL\n\n[Diapo 2]\nIntroduction\n\n[Diapo 3]\nRotations AVL")
+        self.assertEqual(s.chercher("avl").splitlines(), ["chap1.pptx:diapo 1: Les AVL", "chap1.pptx:diapo 3: Rotations AVL"])
+        self.assertIn("chap1.pptx (3 diapos", s.resume_notes())
+
+    def test_pptx_sans_presentation_xml(self):
+        chemin = s.DOSSIER / "brut.pptx"
+        with zipfile.ZipFile(chemin, "w") as archive:
+            for numero, texte in ((10, "dix"), (2, "deux")):
+                archive.writestr(f"ppt/slides/slide{numero}.xml",
+                                 f'<p:sld xmlns:p="{P_NS}" xmlns:a="{A_NS}"><a:p><a:r><a:t>{texte}</a:t></a:r></a:p></p:sld>')
+        self.assertEqual(s.diapos_pptx(chemin), ["deux", "dix"])  # 2 avant 10, pas l'ordre alphabétique
+
+    def test_fichiers_abimes_ou_anciens_formats(self):
+        (s.DOSSIER / "ancien.docx").write_bytes(b"ceci n'est pas une archive")
+        self.assertIn("pas un fichier Word valide", lire("ancien.docx"))
+        self.assertIn(".doc et .ppt ne sont pas pris en charge", lire("ancien.docx"))
+        with zipfile.ZipFile(s.DOSSIER / "vide.pptx", "w") as archive:
+            archive.writestr("autre.xml", "<x/>")
+        self.assertIn("aucune diapositive", lire("vide.pptx"))
+        with zipfile.ZipFile(s.DOSSIER / "casse.docx", "w") as archive:
+            archive.writestr("word/document.xml", "<w:document")
+        self.assertIn("impossible de lire 'casse.docx'", lire("casse.docx"))
+        self.note("ok.txt", "nullptr")
+        self.assertIn("[Fichiers non lus : ancien.docx, casse.docx, vide.pptx]", s.chercher("nullptr"))
+        self.assertIn("illisible", s.resume_notes())
+
+    def test_presentation_en_images(self):
+        creer_pptx(s.DOSSIER / "images.pptx", [[], []])
+        self.assertIn("aucun texte trouvé dans 'images.pptx'", lire("images.pptx"))
+        self.assertIn("images.pptx (2 diapos", s.resume_notes())
+        self.assertIn("aucun texte (images ?)", s.resume_notes())
+
+    def test_cache_relu_apres_modification(self):
+        chemin = s.DOSSIER / "cours.docx"
+        creer_docx(chemin, [["version 1"]])
+        self.assertEqual(s.lire_fichier("cours.docx"), "version 1")
+        creer_docx(chemin, [["version 2"]])
+        s.os.utime(chemin, (chemin.stat().st_atime, chemin.stat().st_mtime + 10))
+        self.assertEqual(s.lire_fichier("cours.docx"), "version 2")
+
+    def test_partie_xml_trop_grosse(self):
+        ancien = s.MAX_OCTETS_XML
+        s.MAX_OCTETS_XML = 10
+        try:
+            creer_docx(s.DOSSIER / "gros.docx", [["un texte un peu long"]])
+            self.assertIn("trop volumineux", lire("gros.docx"))
+        finally:
+            s.MAX_OCTETS_XML = ancien
 
 
 class TestBilan(AvecDossierTemporaire):

@@ -29,8 +29,8 @@ NoteBot : Question 1 : ...
 - **Réponses fondées sur tes notes** : l'agent consulte tes fichiers avant de répondre et cite sa source.
 - **Trois outils** que le modèle choisit lui-même d'utiliser :
   - `lister_fichiers` : liste les notes disponibles ;
-  - `lire_fichier` : lit le contenu d'un fichier (page par page pour un PDF) ;
-  - `chercher` : trouve un mot ou une expression dans toutes les notes, avec le fichier et le numéro de ligne (ou de page pour un PDF).
+  - `lire_fichier` : lit le contenu d'un fichier (page par page pour un PDF, diapositive par diapositive pour un `.pptx`) ;
+  - `chercher` : trouve un mot ou une expression dans toutes les notes, avec le fichier et le numéro de ligne (ou de page pour un PDF, de diapositive pour un `.pptx`).
 - **Mode quiz** : `quiz [sujet]` pose 5 questions tirées de tes notes, corrige chaque réponse (correct, partiel ou incorrect) et donne ton score à la fin.
 - **Niveaux de difficulté** : `quiz facile <sujet>` pose des questions de définition et corrige avec indulgence, et `quiz difficile <sujet>` demande d'expliquer, de comparer ou d'appliquer, avec une correction plus exigeante. Le niveau est enregistré avec le résultat dans `progres.json`.
 - **Cartes mémoire** : `cartes <sujet>` génère une fois un paquet de 10 cartes par défaut (question et réponse, avec le fichier source) à partir de tes notes et l'enregistre dans `cartes/`. Les révisions suivantes ne font aucun appel à l'API : tu vois la question, tu appuies sur Entrée pour la réponse et tu dis si tu la savais. Les cartes les plus souvent ratées reviennent en premier. `cartes` liste tes paquets, et `cartes refaire <sujet>` en génère un nouveau.
@@ -46,7 +46,7 @@ NoteBot : Question 1 : ...
 - **Glossaire** : `glossaire` demande une seule fois à Claude d'extraire de tes notes 15 à 40 termes clés avec leur définition et leur fichier source, puis l'enregistre dans `glossaires/` (un glossaire par cours). Ensuite, `def <terme>` donne la définition instantanément et sans appel à l'API, même avec une faute de frappe (« Tu voulais dire… ? »). `glossaire refaire` le régénère après l'ajout de notes.
 - **Réglages enregistrés** : `reglages` affiche tes préférences, et `reglages <nom> <valeur>` les change : nombre de questions par quiz (`reglages quiz 8`), durée et nombre de questions de l'examen blanc, nombre de cartes par paquet, niveau des quiz lancés sans niveau. NoteBot retient aussi ton cours actif d'une séance à l'autre (désactivable avec `reglages retenir-cours non`). Tout est gardé dans `reglages.json`, et `reglages defaut` remet tout comme au départ.
 - **Saisie confortable** : la touche Tab complète les commandes et leurs arguments (niveaux de quiz, cours, paquets de cartes, termes du glossaire, même avec des espaces). Les flèches haut et bas rappellent tes commandes précédentes, gardées d'une séance à l'autre dans `.notebot_historique`. Les réponses aux quiz n'y sont pas enregistrées. Fonctionne sous Linux et macOS ; sous Windows, installe `pyreadline3` pour en profiter (sans lui, NoteBot marche normalement).
-- **Commandes rapides, sans API** : `notes` liste tes notes (taille, date de modification, nombre de pages des PDF, et PDF illisibles signalés), et `cherche <mot>` trouve un mot dans toutes tes notes. Les deux répondent instantanément et ne coûtent rien.
+- **Commandes rapides, sans API** : `notes` liste tes notes (taille, date de modification, nombre de pages des PDF et de diapositives des `.pptx`, fichiers illisibles signalés), et `cherche <mot>` trouve un mot dans toutes tes notes. Les deux répondent instantanément et ne coûtent rien.
 - **Suivi de la consommation** : `conso` affiche le nombre d'appels à l'API et de tokens utilisés depuis le lancement (y compris pour les quiz et les fiches). Un résumé s'affiche aussi quand tu quittes. Si tu indiques les prix de ton modèle, NoteBot estime le coût de la séance.
 - **Export de la conversation** : `export` enregistre tes questions et les réponses de NoteBot dans un fichier Markdown (`conversations/AAAA-MM-JJ_HHhMM.md`), sans les détails techniques des outils, pour relire une séance de révision plus tard.
 - **Conversation continue** : le bot se souvient des questions précédentes. La commande `reset` repart de zéro.
@@ -56,6 +56,7 @@ NoteBot : Question 1 : ...
 - **Révision par cours** : `cours INF1120` limite NoteBot aux notes de ce cours. Les réponses, les quiz, les fiches, les cartes et `cherche` n'utilisent alors que ces notes, et le cours actif s'affiche devant `Toi :`. `cours` liste tes cours, et `cours tous` revient à toutes tes notes. Un quiz sans sujet lancé dans un cours est enregistré sous le nom du cours.
 - **Sécuritaire** : l'agent n'a accès qu'au dossier `notes/` et à ses sous-dossiers, en lecture seule. Les chemins comme `../` et les liens qui mènent hors du dossier sont refusés.
 - **Notes en PDF** : NoteBot lit aussi tes PDF (diapos, notes exportées). Il cite la page où il a trouvé l'information, par exemple `chapitre3.pdf:page 4`. Les PDF protégés par mot de passe, abîmés ou numérisés (images sans texte) sont signalés clairement au lieu de faire planter le bot.
+- **Notes Word et PowerPoint** : NoteBot lit aussi les documents Word (`.docx`, tableaux compris) et les présentations PowerPoint (`.pptx`), sans rien installer de plus : ce sont des archives ZIP de XML que Python sait lire seul. Les diapositives sont lues dans l'ordre de la présentation et citées comme `chapitre1.pptx:diapo 3`. Les anciens formats `.doc` et `.ppt` ne sont pas pris en charge : NoteBot te propose de les enregistrer en `.docx` ou `.pptx`.
 - Formats acceptés : `.txt`, `.md` et `.pdf`.
 
 ## Fonctionnement
@@ -142,7 +143,7 @@ Pour réduire les coûts, utilise `NOTEBOT_MODELE=claude-haiku-5-5`. Les prix de
 
 ## Utilisation
 
-1. Place tes notes (`.txt`, `.md` ou `.pdf`) dans le dossier `notes/`, directement ou dans des sous-dossiers par cours. Il est créé automatiquement au premier lancement.
+1. Place tes notes (`.txt`, `.md`, `.pdf`, `.docx` ou `.pptx`) dans le dossier `notes/`, directement ou dans des sous-dossiers par cours. Il est créé automatiquement au premier lancement.
 2. Lance NoteBot :
 
 ```bash
@@ -187,7 +188,7 @@ notebot/
 ├── requirements.txt  # Dépendances Python (anthropic, pypdf)
 ├── tests/        # Tests automatiques (unittest), sans appel à l'API
 ├── .github/workflows/tests.yml  # Lance les tests sur GitHub à chaque push
-├── notes/        # Tes fichiers de notes (.txt, .md, .pdf), sous-dossiers acceptés, non versionnés
+├── notes/        # Tes fichiers de notes (.txt, .md, .pdf, .docx, .pptx), sous-dossiers acceptés, non versionnés
 ├── fiches/       # Fiches de révision générées, non versionnées
 ├── cartes/        # Paquets de cartes mémoire, non versionnés
 ├── conversations/  # Conversations exportées, non versionnées
@@ -205,6 +206,7 @@ notebot/
 - [ ] API web (Flask) avec sessions, mot de passe et limite de requêtes
 - [ ] Interface web de chat
 - [x] Prise en charge des notes en PDF
+- [x] Prise en charge des notes Word (.docx) et PowerPoint (.pptx)
 - [x] Génération de quiz et de fiches de révision
 - [x] Tests automatiques et intégration continue
 - [ ] Déploiement en ligne
@@ -215,7 +217,7 @@ notebot/
 python -m unittest -v
 ```
 
-Les 119 tests couvrent la lecture des notes (sous-dossiers, cours et sécurité compris), la boucle d'agent, les quiz, l'examen blanc (avec une horloge factice), le carnet d'erreurs, le bilan, la méthode Feynman, le planning, le glossaire, la complétion avec Tab, les réglages, la couverture des notes, la progression, la révision espacée, les fiches, l'export et les cartes mémoire. Ils remplacent l'API par un faux client : ils ne coûtent rien, ne demandent pas de clé et s'exécutent en moins d'une seconde. Sur GitHub, ils tournent automatiquement à chaque push avec Python 3.11, 3.12 et 3.13.
+Les 126 tests couvrent la lecture des notes (Word et PowerPoint,sous-dossiers, cours et sécurité compris), la boucle d'agent, les quiz, l'examen blanc (avec une horloge factice), le carnet d'erreurs, le bilan, la méthode Feynman, le planning, le glossaire, la complétion avec Tab, les réglages, la couverture des notes, la progression, la révision espacée, les fiches, l'export et les cartes mémoire. Ils remplacent l'API par un faux client : ils ne coûtent rien, ne demandent pas de clé et s'exécutent en moins d'une seconde. Sur GitHub, ils tournent automatiquement à chaque push avec Python 3.11, 3.12 et 3.13.
 
 ## Publier tes changements
 
