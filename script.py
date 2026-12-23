@@ -618,6 +618,10 @@ def echanges(messages):
 
 def question_affichee(question):
     """Remplace les consignes internes du quiz par un texte lisible dans l'export."""
+    if question.startswith("Mode QCM : "):
+        trouve = re.match(r"Mode QCM : prépare (\d+) questions à choix multiples (sur « (.+?) »)?", question)
+        sujet = f" sur « {trouve.group(3)} »" if trouve and trouve.group(3) else ""
+        return f"*QCM{sujet}*"
     if question.startswith("Méthode Feynman : "):
         trouve = re.search(r"« (.+?) ».*?Mon explication :\n(.*?)\n\nConsulte d'abord", question, re.DOTALL)
         return f"*Méthode Feynman : {trouve.group(1)}*\n\n{trouve.group(2)}" if trouve else "*Méthode Feynman*"
@@ -1280,6 +1284,105 @@ def resume_paquets(dossier=None):
 
 
 # --------------------------------------------------------------------------
+# QCM : toutes les questions préparées en un seul appel, puis corrigées sans l'API
+# --------------------------------------------------------------------------
+
+LETTRES = "ABCD"
+
+
+def demande_qcm(sujet, nombre, niveau=NIVEAU_PAR_DEFAUT):
+    portee = f"sur « {sujet} »" if sujet else "sur des sujets variés de mes notes"
+    consigne = NIVEAUX[niveau]["question"]
+    return (
+        f"Mode QCM : prépare {nombre} questions à choix multiples {portee}. "
+        "Consulte d'abord mes notes avec les outils et ne pose que des questions dont la réponse s'y trouve. "
+        + (f"{consigne} " if consigne else "")
+        + f"Si mes notes ne parlent pas du sujet, réponds uniquement : {AUCUNE_NOTE}\n\n"
+        "Sinon, réponds UNIQUEMENT avec les questions, dans ce format exact pour chacune :\n"
+        "Q1 : <question>\nA) <choix>\nB) <choix>\nC) <choix>\nD) <choix>\n"
+        "Réponse : <une seule lettre>\nExplication : <une ou deux phrases> (fichier)\n\n"
+        "Une seule bonne réponse par question. Les mauvais choix doivent être plausibles. "
+        "Varie la position de la bonne réponse."
+    )
+
+
+def lire_qcm(texte):
+    """Extrait [{'question', 'choix': {'A': ...}, 'reponse': 'B', 'explication'}] d'une réponse au format QCM.
+    Une question est gardée seulement si elle a au moins 2 choix et une bonne réponse parmi eux."""
+    questions, actuelle = [], None
+
+    def terminer():
+        if actuelle and len(actuelle["choix"]) >= 2 and actuelle["reponse"] in actuelle["choix"]:
+            questions.append(actuelle)
+
+    for ligne in texte.splitlines():
+        ligne = ligne.strip().strip("*").strip()
+        if (trouve := re.match(r"^Q\s*\d*\s*[:.)-]\s*(.+)", ligne, re.IGNORECASE)):
+            terminer()
+            actuelle = {"question": trouve.group(1).strip(), "choix": {}, "reponse": None, "explication": ""}
+        elif actuelle is None:
+            continue
+        elif (trouve := re.match(r"^\(?([A-D])[).:]\s*(.+)", ligne)):
+            actuelle["choix"][trouve.group(1)] = trouve.group(2).strip()
+        elif (trouve := re.match(r"^(?:Bonne\s+)?r[ée]ponse\s*:\s*\**\s*\(?([A-D])\b", ligne, re.IGNORECASE)):
+            actuelle["reponse"] = trouve.group(1).upper()
+        elif (trouve := re.match(r"^Explication\s*:\s*(.+)", ligne, re.IGNORECASE)):
+            actuelle["explication"] = trouve.group(1).strip()
+        elif ligne and actuelle["explication"]:
+            actuelle["explication"] += " " + ligne
+    terminer()
+    return questions
+
+
+def texte_question_qcm(question):
+    return "\n".join([question["question"]] + [f"{l}) {c}" for l, c in question["choix"].items()])
+
+
+def lancer_qcm(conversation, sujet="", nombre=None, niveau=NIVEAU_PAR_DEFAUT, demander=None, afficher=print):
+    """Prépare le QCM en un appel, puis pose les questions et corrige chaque réponse tout de suite, sans l'API.
+    Les questions ratées vont dans le carnet d'erreurs. Retourne la liste des verdicts."""
+    demander = demander or input
+    nombre = nombre or QUIZ_QUESTIONS
+    afficher(f"\nJe prépare un QCM de {pluriel(nombre, 'question')}{f' sur « {sujet} »' if sujet else ''}...")
+    texte, outils = conversation.envoyer(demande_qcm(sujet, nombre, niveau))
+    for outil in outils:
+        afficher(f"  [outil] {outil['nom']}({outil['arguments']})")
+    if AUCUNE_NOTE in texte:
+        afficher(f"\nJe n'ai rien trouvé sur « {sujet} » dans tes notes, donc pas de QCM.")
+        return []
+    questions = lire_qcm(texte)[:nombre]
+    if not questions:
+        afficher("\nJe n'ai pas réussi à lire le QCM préparé. Réessaie dans un instant.")
+        return []
+    afficher(f"\nQCM prêt : {pluriel(len(questions), 'question')}. Réponds par une lettre, ou 'stop' pour arrêter.")
+    verdicts = []
+    for numero, question in enumerate(questions, start=1):
+        afficher(f"\nQuestion {numero}/{len(questions)} : {texte_question_qcm(question)}")
+        lettres = "/".join(question["choix"])
+        while True:
+            try:
+                reponse = demander(f"Ta réponse ({lettres}) : ").strip().upper()
+            except (EOFError, KeyboardInterrupt):
+                reponse = "STOP"
+            if reponse in ("STOP", "Q", "QUITTER") or reponse in question["choix"]:
+                break
+            afficher(f"Réponds par une des lettres {lettres}, ou 'stop'.")
+        if reponse in ("STOP", "Q", "QUITTER"):
+            break
+        bonne = question["reponse"]
+        correction = f"{bonne}) {question['choix'][bonne]}" + (f"\n{question['explication']}" if question["explication"] else "")
+        if reponse == bonne:
+            verdicts.append("correct")
+            afficher(f"Correct ! {question['explication']}".rstrip())
+        else:
+            verdicts.append("incorrect")
+            afficher(f"Non : la bonne réponse est {correction}")
+            noter_erreur(texte_question_qcm(question), f"Bonne réponse : {correction}", sujet or COURS or "")
+    afficher("\n" + resume_score(verdicts).replace("Quiz terminé", "QCM terminé", 1))
+    return verdicts
+
+
+# --------------------------------------------------------------------------
 # Carnet d'erreurs : les questions ratées en quiz ou en examen, à revoir sans l'API
 # --------------------------------------------------------------------------
 
@@ -1449,7 +1552,7 @@ def lancer_feynman(conversation, notion, demander=None, afficher=print):
 
 # Ce que NoteBot compte chaque jour, avec son libellé dans le bilan
 ACTIVITES = {
-    "questions": "question posée", "quiz": "quiz", "examen": "examen blanc",
+    "questions": "question posée", "quiz": "quiz", "qcm": "QCM", "examen": "examen blanc",
     "cartes": "carte révisée", "erreurs": "erreur révisée", "explications": "explication Feynman",
 }
 JOURS_SEMAINE = "LMMJVSD"
@@ -1979,6 +2082,7 @@ def commandes():
         ("quiz [sujet]", f"{pluriel(QUIZ_QUESTIONS, 'question')} sur tes notes, corrigées une par une ('stop' pour arrêter)", True),
         ("quiz difficile [sujet]", "questions plus exigeantes (ou 'quiz facile' pour plus simple)", True),
         ("quiz revoir", "quiz sur le sujet le plus en retard dans ta révision", True),
+        ("qcm [niveau] [sujet]", "questions à choix multiples, corrigées tout de suite et sans API", True),
         ("feynman <notion>", "explique une notion avec tes mots, Claude te note sur 10", True),
         ("examen [minutes] [sujet]", f"examen blanc : {pluriel(EXAMEN_QUESTIONS, 'question')} chronométrées, corrigées à la fin", True),
         ("fiche <sujet>", "génère une fiche de révision dans fiches/", True),
@@ -2150,7 +2254,7 @@ def changer_reglage(arguments, fichier=None):
 COMMANDES_SAISIE = {
     "aide": False, "bilan": False, "couverture": False, "cartes": True, "cherche": True, "conso": False, "cours": True,
     "def": True, "erreurs": True, "examen": True, "export": False, "feynman": True, "fiche": True,
-    "glossaire": True, "notes": False, "planning": True, "progres": False, "quiz": True,
+    "glossaire": True, "notes": False, "planning": True, "progres": False, "qcm": True, "quiz": True,
     "quitter": False, "reglages": True, "reset": False, "revoir": False,
 }
 TAILLE_HISTORIQUE = 500
@@ -2171,6 +2275,7 @@ def options_commande(commande):
     """Ce que Tab propose après une commande."""
     options = {
         "quiz": lambda: list(NIVEAUX) + ["revoir"],
+        "qcm": lambda: list(NIVEAUX),
         "cours": lambda: [nom for nom, _ in liste_cours()] + ["tous"],
         "cartes": lambda: sujets_paquets() + ["refaire"],
         "def": termes_glossaire,
@@ -2437,6 +2542,26 @@ def main():
                 print("\nErreur :", erreur)
             except OSError as erreur:
                 print("\nImpossible d'enregistrer la fiche :", erreur)
+            continue
+        if question.lower() == "qcm" or question.lower().startswith("qcm "):
+            niveau, sujet = lire_commande_quiz(question[3:])
+            repere = len(conversation.notes_lues)
+            try:
+                verdicts = lancer_qcm(conversation, sujet, nombre=QUIZ_QUESTIONS, niveau=niveau)
+            except anthropic.APIError as erreur:
+                print("\nErreur de l'API :", erreur)
+                continue
+            except TropDEtapes as erreur:
+                print("\nErreur :", erreur)
+                continue
+            if verdicts:
+                noter_activite("qcm")
+            try:
+                if enregistrer_quiz(sujet or COURS or "", verdicts, niveau=niveau,
+                                    notes=conversation.notes_depuis(repere)):
+                    print("Résultat enregistré. Tape 'progres' pour voir ton évolution.")
+            except OSError as erreur:
+                print("\nImpossible d'enregistrer le résultat du QCM :", erreur)
             continue
         if question.lower() == "examen" or question.lower().startswith("examen "):
             minutes, sujet = lire_commande_examen(question[6:])

@@ -1053,6 +1053,69 @@ class TestFormatsOffice(AvecDossierTemporaire):
             s.MAX_OCTETS_XML = ancien
 
 
+class TestQCM(AvecDossierTemporaire):
+    TEXTE = ("Voici ton QCM :\n\n"
+             "**Q1 : Que contient un pointeur ?**\nA) Une valeur\nB) Une adresse mémoire\nC) Un type\nD) Rien\n"
+             "Réponse : B\nExplication : Un pointeur stocke une adresse\n(pointeurs.txt).\n\n"
+             "Q2. Après delete, on met le pointeur à :\n(A) 0xFF\n(B) nullptr\nC: void\n"
+             "**Bonne réponse : (B)**\nExplication : Pour éviter un pointeur pendant.\n\n"
+             "Q3 : Question sans bonne réponse valide\nA) oui\nB) non\nRéponse : D\n\n"
+             "Q4 : Un seul choix\nA) seul\nRéponse : A")
+
+    def test_lire_qcm(self):
+        questions = s.lire_qcm(self.TEXTE)
+        self.assertEqual(len(questions), 2)
+        self.assertEqual(questions[0]["question"], "Que contient un pointeur ?")
+        self.assertEqual(questions[0]["choix"], {"A": "Une valeur", "B": "Une adresse mémoire", "C": "Un type", "D": "Rien"})
+        self.assertEqual(questions[0]["reponse"], "B")
+        self.assertEqual(questions[0]["explication"], "Un pointeur stocke une adresse (pointeurs.txt).")
+        self.assertEqual((questions[1]["choix"], questions[1]["reponse"]),
+                         ({"A": "0xFF", "B": "nullptr", "C": "void"}, "B"))
+
+    def lancer(self, texte, saisies, nombre=5):
+        client = FauxClient(reponse_api(bloc_texte(texte)))
+        saisies = iter(saisies)
+        affiche = []
+        verdicts = s.lancer_qcm(s.Conversation(client), "pointeurs", nombre=nombre, demander=lambda _: next(saisies),
+                                afficher=lambda *a: affiche.append(" ".join(map(str, a))))
+        return verdicts, client, affiche
+
+    def test_un_seul_appel_et_correction_locale(self):
+        verdicts, client, affiche = self.lancer(self.TEXTE, ["b", "E", "a"])
+        self.assertEqual(verdicts, ["correct", "incorrect"])
+        self.assertEqual(len(client.recus), 1)  # la correction ne fait aucun appel
+        self.assertIn("Mode QCM : prépare 5 questions", client.recus[0][0]["content"])
+        self.assertTrue(any(l.startswith("Correct ! Un pointeur stocke") for l in affiche))
+        self.assertTrue(any("Réponds par une des lettres A/B/C" in l for l in affiche))  # « E » refusé
+        self.assertTrue(any(l.startswith("Non : la bonne réponse est B) nullptr") for l in affiche))
+        self.assertIn("1/2 (50 %)", affiche[-1])
+        carnet = s.charger_carnet()["cartes"]
+        self.assertEqual(len(carnet), 1)
+        self.assertTrue(carnet[0]["question"].startswith("Après delete, on met le pointeur à :\nA) 0xFF"))
+        self.assertTrue(carnet[0]["reponse"].startswith("Bonne réponse : B) nullptr"))
+
+    def test_stop_et_nombre_limite(self):
+        verdicts, _, _ = self.lancer(self.TEXTE, ["stop"])
+        self.assertEqual(verdicts, [])
+        verdicts, _, affiche = self.lancer(self.TEXTE, ["B"], nombre=1)
+        self.assertEqual(verdicts, ["correct"])
+        self.assertTrue(any("QCM prêt : 1 question." in l for l in affiche))
+
+    def test_sujet_absent_ou_reponse_illisible(self):
+        verdicts, _, affiche = self.lancer(s.AUCUNE_NOTE, [])
+        self.assertEqual(verdicts, [])
+        self.assertIn("pas de QCM", affiche[-1])
+        verdicts, _, affiche = self.lancer("Désolé.", [])
+        self.assertIn("pas réussi à lire", affiche[-1])
+
+    def test_niveau_et_export(self):
+        demande = s.demande_qcm("AVL", 3, "difficile")
+        self.assertIn("Niveau difficile", demande)
+        self.assertEqual(s.question_affichee(demande), "*QCM sur « AVL »*")
+        self.assertEqual(s.question_affichee(s.demande_qcm("", 3)), "*QCM*")
+        self.assertEqual(s.completions("qcm d"), ["qcm difficile"])
+
+
 class TestBilan(AvecDossierTemporaire):
     AUJOURDHUI = dt.date(2026, 12, 6)  # un dimanche
 
@@ -1261,7 +1324,7 @@ class TestCartes(AvecDossierTemporaire):
 class TestAide(unittest.TestCase):
     def test_toutes_les_commandes_sont_listees(self):
         aide = s.texte_aide()
-        for commande in ("quiz revoir", "examen [minutes] [sujet]", "erreurs", "bilan", "feynman <notion>", "planning <date> [cours]", "glossaire", "def <terme>", "reglages", "couverture", "cartes <sujet>", "cours <nom>", "fiche <sujet>", "cherche <mot>", "progres",
+        for commande in ("quiz revoir", "examen [minutes] [sujet]", "erreurs", "bilan", "feynman <notion>", "planning <date> [cours]", "glossaire", "def <terme>", "reglages", "couverture", "qcm [niveau] [sujet]", "cartes <sujet>", "cours <nom>", "fiche <sujet>", "cherche <mot>", "progres",
                          "revoir", "conso", "export", "reset", "quitter"):
             self.assertIn(commande, aide)
 
